@@ -1,0 +1,87 @@
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+:root {
+  --bg-color: #f9f9f9;
+  --text-color: #333;
+  --title-color: #222;
+  --subtitle-color: #999;
+  --container-bg: #fafafa;
+  --input-bg: white;
+  --border-color: #e8e8e8;
+  --icon-color: #999;
+  --placeholder-color: #bbb;
+  --secondary-text: #666;
+  --menu-bg: white;
+  --hover-bg: #f9f9f9;
+  --card-bg: white;
+  --subcard-bg: #9bd6ef;
+  --shadow-color: rgba(0, 0, 0, 0.1);
+  --focus-color: rgba(0, 0, 0, 0.2);
+}
+
+.dark {
+  --bg-color: #1a1a1a;
+  --text-color: #e0e0e0;
+  --title-color: #ffffff;
+  --subtitle-color: #cccccc;
+  --container-bg: #2a2a2a;
+  --input-bg: #333;
+  --border-color: #555;
+  --icon-color: #ccc;
+  --placeholder-color: #888;
+  --secondary-text: #aaa;
+  --menu-bg: #333;
+  --hover-bg: #444;
+  --card-bg: #333;
+  --subcard-bg: #145c72;
+  --shadow-color: rgba(0, 0, 0, 0.3);
+  --focus-color: rgba(255, 255, 255, 0.2);
+}
+
+body {
+  font-family:
+    -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+  color: var(--text-color);
+  background: var(--bg-color);
+  line-height: 1.6;
+  transition:
+    background-color 0.3s,
+    color 0.3s;
+}
+
+html,
+body,
+#app {
+  width: 100%;
+  height: 100%;
+}
+
+/* View Transitions API overrides */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+
+/* Ensure the shrinking old view (Dark) is on top during Dark->Light transition */
+.theme-transition-back::view-transition-old(root) {
+  z-index: 999;
+}
+.theme-transition-back::view-transition-new(root) {
+  z-index: 1;
+}
+
+@keyframes slideUpFade {
+  from {
+    opacity: 0;
+    transform: translateY(30px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}

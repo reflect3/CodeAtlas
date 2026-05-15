@@ -1,0 +1,56 @@
+{
+  "title": "CodeAtlas Documentation",
+  "author": "CodeAtlas Team",
+  "description": "Documentation for the CodeAtlas project",
+  "language": "zh-CN",
+  "isbn": "",
+  "plugins": [
+    "highlight",
+    "search",
+    "sharing",
+    "fontsettings",
+    "theme-default",
+    "prism",
+    "anchors",
+    "expandable-chapters",
+    "splitter",
+    "back-to-top-button",
+    "page-toc-button",
+    "alerts",
+    "include-codeblock",
+    "lunr",
+    "mermaid-gb3"
+  ],
+  "pluginsConfig": {
+    "sharing": {
+      "facebook": false,
+      "twitter": false,
+      "google": false,
+      "weibo": false,
+      "instapaper": false,
+      "vk": false,
+      "all": ["facebook", "google", "twitter", "weibo", "instapaper"]
+    },
+    "prism": {
+      "css": [
+        "prismjs/themes/prism-tomorrow.css"
+      ]
+    },
+    "alerts": {},
+    "lunr": {}
+  },
+  "links": {
+    "sidebar": {
+      "Home": "./",
+      "Docs": "./"
+    }
+  },
+  "structure": {
+    "readme": "README.md",
+    "summary": "SUMMARY.md"
+  },
+  "variables": {
+    "version": "1.0.0"
+  },
+  "gitbook": ">=3.0.0"
+}
