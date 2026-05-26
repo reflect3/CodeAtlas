@@ -90,6 +90,7 @@ DEEPSEEK_API_KEY=your_deepseek_api_key_here
 ```
 
 `LLM_PLATFORM` 支持 `ollama`、`google`、`deepseek`、`openai`、`glm`、`minimax`。使用 GitHub / Gitee 私有仓库或避免频率限制时，请配置对应 token。
+使用 OpenAI 兼容接口或中转服务时，将 `LLM_PLATFORM=openai`，并设置 `OPENAI_BASE_URL`，例如 `https://api.openai.com/v1` 或你的自定义接口地址。
 
 ### 4. 启动后端 API
 

@@ -14,6 +14,9 @@ export default [
   eslintPluginPrettierRecommended,
   {
     files: ['src/**/*.{js,jsx,ts,tsx,vue}'],
+    settings: {
+      'vue/version': '3.4.0',
+    },
     languageOptions: {
       ecmaVersion: 2020,
       sourceType: 'module',
@@ -29,6 +32,7 @@ export default [
     },
     rules: {
       'vue/multi-word-component-names': 'off',
+      'vue/no-v-model-argument': 'off',
       'no-unused-vars': 'off',
       '@typescript-eslint/no-unused-vars': 'off',
     },

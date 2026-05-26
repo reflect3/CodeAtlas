@@ -54,6 +54,14 @@ export interface WikiFilesResponse {
   total_files: number
 }
 
+export interface DeleteRepoResponseData {
+  owner: string
+  repo: string
+  deleted_paths: string[]
+  missing_paths: string[]
+  failed_paths: string[]
+}
+
 interface ListResponse {
   wikis: WikiInfo[]
   total_wikis: number
@@ -129,6 +137,16 @@ export const getWikiFiles = async (
     method: 'GET',
     url: `/agents/wikis/${owner}/${repo}`,
     params: { mode },
+  })
+}
+
+export const deleteRepoDocs = async (
+  owner: string,
+  repo: string
+): Promise<BaseResponse<DeleteRepoResponseData>> => {
+  return request<DeleteRepoResponseData>({
+    method: 'DELETE',
+    url: `/agents/wikis/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`,
   })
 }
 

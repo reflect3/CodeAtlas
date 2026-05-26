@@ -1,11 +1,11 @@
 import os
+import re
 from collections import defaultdict
 from datetime import datetime
-from typing import TypedDict, List, Annotated, Sequence, Tuple, Dict
+from typing import TypedDict, List, Annotated, Sequence, Tuple, Dict, Optional
 from textwrap import dedent
 
 from langchain_chroma import Chroma
-from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_core.documents import Document
 from langchain_community.document_loaders import DirectoryLoader, TextLoader
 from langchain_core.messages import BaseMessage, HumanMessage, AIMessage, SystemMessage
@@ -15,6 +15,7 @@ from langgraph.graph import StateGraph, START, END
 from sentence_transformers import CrossEncoder
 
 from config import CONFIG
+from agents.embeddings import create_embeddings
 from app.models.rag import RAGAnswerData, RAGStreamStepData
 
 
@@ -52,7 +53,7 @@ class RAGAgent:
     def __init__(
         self,
         wikis_dir: str = ".wikis",
-        embeddings_model_name: str = "sentence-transformers/all-MiniLM-L6-v2",
+        embeddings_model_name: Optional[str] = None,
         max_retrieval_attempts: int = 2,
         retrieval_k: int = 5,
         history_window_size: int = 10,
@@ -62,7 +63,7 @@ class RAGAgent:
         rerank_top_n: int = 20,
         final_top_k: int = 10,
         use_cross_encoder: bool = True,
-        cross_encoder_model: str = "cross-encoder/ms-marco-MiniLM-L-6-v2",
+        cross_encoder_model: Optional[str] = None,
     ):
         # normalize mode
         mode = (mode or "fast").lower()
@@ -85,7 +86,7 @@ class RAGAgent:
         final_top_k = retrieval_k
 
         self.wikis_dir = wikis_dir
-        self.embeddings_model_name = embeddings_model_name
+        self.embeddings_model_name = embeddings_model_name or CONFIG.EMBEDDING_MODEL
         self.max_retrieval_attempts = max_retrieval_attempts
         self.retrieval_k = retrieval_k
         self.history_window_size = history_window_size
@@ -98,10 +99,24 @@ class RAGAgent:
         self.rerank_top_n = rerank_top_n
         self.final_top_k = final_top_k
         self.use_cross_encoder = use_cross_encoder
-        self.cross_encoder_model = cross_encoder_model
+        self.cross_encoder_model = cross_encoder_model or CONFIG.RERANK_MODEL
         self._cross_encoder = None  # Lazy-loaded
 
         self.app = self._build_graph()
+
+    @staticmethod
+    def _safe_model_path_part(model_name: str) -> str:
+        """Create a filesystem-safe directory name for a model id."""
+        return re.sub(r"[^A-Za-z0-9_.-]+", "_", model_name).strip("_") or "default"
+
+    def _get_vectorstore_persist_directory(self, repo_dir: str) -> str:
+        """Use a model-specific Chroma directory when the embedding model is customized."""
+        default_model = "sentence-transformers/all-MiniLM-L6-v2"
+        if self.embeddings_model_name == default_model:
+            return f"./.chroma_dbs/{repo_dir}"
+
+        model_dir = self._safe_model_path_part(self.embeddings_model_name)
+        return f"./.chroma_dbs/{repo_dir}/{model_dir}"
 
     @staticmethod
     def _extract_sources_from_docs(docs: List[Document]) -> List[str]:
@@ -747,12 +762,21 @@ class RAGAgent:
 
         # load all documents from all directories
         repo_docs = []
+        skipped_empty_docs = 0
         for path in candidate_paths:
             loader = DirectoryLoader(
-                path, glob="**/*", loader_cls=TextLoader, show_progress=False
+                path,
+                glob="**/*",
+                loader_cls=TextLoader,
+                loader_kwargs={"encoding": "utf-8", "autodetect_encoding": True},
+                show_progress=False,
             )
             docs = loader.load()
             for doc in docs:
+                if not (doc.page_content or "").strip():
+                    skipped_empty_docs += 1
+                    continue
+
                 # Preserve original loader source (usually the absolute file path)
                 original_source = doc.metadata.get("source")
                 if original_source:
@@ -773,7 +797,7 @@ class RAGAgent:
 
                 # Also mark which wiki sub-directory this document came from
                 doc.metadata["wiki_dir"] = os.path.relpath(path, self.wikis_dir)
-            repo_docs.extend(docs)
+                repo_docs.append(doc)
 
         # if no documents are available, return empty
         if not repo_docs:
@@ -782,10 +806,8 @@ class RAGAgent:
         # merge all documents into the same collection (by repo_dir)
         vectorstore = Chroma(
             collection_name=repo_dir,
-            embedding_function=HuggingFaceEmbeddings(
-                model_name=self.embeddings_model_name
-            ),
-            persist_directory=f"./.chroma_dbs/{repo_dir}",
+            embedding_function=create_embeddings(self.embeddings_model_name),
+            persist_directory=self._get_vectorstore_persist_directory(repo_dir),
         )
 
         if not vectorstore.get()["ids"]:
@@ -793,6 +815,8 @@ class RAGAgent:
                 f"Indexing documents for: {repo_dir} "
                 f"from {len(candidate_paths)} wiki directories"
             )
+            if skipped_empty_docs:
+                print(f"Skipped {skipped_empty_docs} empty wiki documents")
             vectorstore.add_documents(repo_docs)
         else:
             print(f"Using existing vectorstore for: {repo_dir}")

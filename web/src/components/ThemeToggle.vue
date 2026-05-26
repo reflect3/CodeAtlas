@@ -11,14 +11,24 @@
 <script setup lang="ts">
 import { inject, nextTick, type Ref } from 'vue'
 
+interface ViewTransition {
+  ready: Promise<void>
+  finished: Promise<void>
+}
+
+interface DocumentWithViewTransition extends Document {
+  startViewTransition?: (updateCallback: () => Promise<void> | void) => ViewTransition
+}
+
 const { isDarkMode, toggleTheme } = inject('theme') as {
   isDarkMode: Ref<boolean>
   toggleTheme: () => void
 }
 
 const handleToggle = async (event: MouseEvent) => {
-  // @ts-ignore
-  if (!document.startViewTransition) {
+  const viewTransitionDocument = document as DocumentWithViewTransition
+
+  if (!viewTransitionDocument.startViewTransition) {
     toggleTheme()
     return
   }
@@ -34,8 +44,7 @@ const handleToggle = async (event: MouseEvent) => {
     document.documentElement.classList.add('theme-transition-back')
   }
 
-  // @ts-ignore
-  const transition = document.startViewTransition(async () => {
+  const transition = viewTransitionDocument.startViewTransition(async () => {
     toggleTheme()
     await nextTick()
   })

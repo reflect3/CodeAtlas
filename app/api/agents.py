@@ -128,6 +128,37 @@ async def list_documentation(
     )
 
 
+@router.delete("/wikis/{owner}/{repo}")
+async def delete_repository_documentation(
+    owner: str,
+    repo: str,
+    agent_service: AgentService = Depends(get_agent_service),
+) -> BaseResponse:
+    """Delete all local files related to a generated repository."""
+    try:
+        data = agent_service.delete_repository_files(owner, repo)
+    except ValueError as exc:
+        return BaseResponse(
+            message=str(exc),
+            code=400,
+            data={"error": str(exc)},
+        )
+
+    if data.failed_paths:
+        return BaseResponse(
+            message="Failed to delete some repository files.",
+            code=500,
+            data=data,
+        )
+
+    if data.deleted_paths:
+        message = "Repository files deleted successfully."
+    else:
+        message = "Repository files were already absent."
+
+    return BaseResponse(message=message, code=200, data=data)
+
+
 # curl "http://localhost:8000/api/v1/agents/wikis/octocat/Hello-World?mode=moe"
 @router.get("/wikis/{owner}/{repo}")
 async def get_wiki_files(

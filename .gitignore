@@ -1,0 +1,90 @@
+# Python bytecode and build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+wheels/
+*.egg-info/
+.eggs/
+pip-wheel-metadata/
+
+# Python tooling and test output
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.pyre/
+.tox/
+.nox/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+*.cover
+.hypothesis/
+
+# Virtual environments and local Python tooling
+.venv/
+venv/
+env/
+ENV/
+.uv/
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+*.local
+
+# Project local data and generated output
+.repos/
+.wikis/
+.logs/
+.cache/
+.tmp/
+.graphs/
+.chroma_dbs/
+.evaluate/
+evaluation_results/
+evaluation_results*.out
+*.log
+
+# Frontend
+node_modules/
+web/node_modules/
+web/dist/
+web/.vite/
+web/.cache/
+web/coverage/
+.vite/
+dist/
+coverage/
+web/package-lock.json
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Jupyter
+.ipynb_checkpoints/
+*/.ipynb_checkpoints/
+
+# Generated docs
+display/_book/
+display/SUMMARY.md
+
+# Local agent/Codex workspace files
+.agents/
+.codex/
+skills/
+
+# Editors and OS files
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+desktop.ini

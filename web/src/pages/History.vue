@@ -9,68 +9,103 @@
       </header>
 
       <div v-if="loading" class="status-text">Loading history...</div>
-      <div v-else-if="error" class="status-text error">{{ error }}</div>
 
-      <div v-else class="grid">
-        <!-- Add repo tile -->
-        <div class="repo-card add-repo-card" @click="goHome" style="animation-delay: 0s">
-          <div class="repo-main">
-            <div>
-              <h2 class="repo-name">Add repo</h2>
-            </div>
-            <div class="repo-footer add-repo-footer">
-              <div class="mode-selector-wrapper">
-                <div class="mode-toggle placeholder-mode-toggle">
-                  <button class="mode-btn placeholder-btn">SUB</button>
-                  <button class="mode-btn placeholder-btn">MOE</button>
-                </div>
+      <template v-else>
+        <div v-if="error" class="status-text error">{{ error }}</div>
+        <div v-if="notice" class="status-text notice">{{ notice }}</div>
+
+        <div class="grid">
+          <!-- Add repo tile -->
+          <div class="repo-card add-repo-card" @click="goHome" style="animation-delay: 0s">
+            <div class="repo-main">
+              <div>
+                <h2 class="repo-name">Add repo</h2>
               </div>
-              <p class="repo-meta">Paste a new repo link to generate docs</p>
+              <div class="repo-footer add-repo-footer">
+                <div class="mode-selector-wrapper">
+                  <div class="mode-toggle placeholder-mode-toggle">
+                    <button class="mode-btn placeholder-btn">SUB</button>
+                    <button class="mode-btn placeholder-btn">MOE</button>
+                  </div>
+                </div>
+                <p class="repo-meta">Paste a new repo link to generate docs</p>
+              </div>
             </div>
+            <button class="enter-btn add-btn" aria-label="Add repo" @click.stop="goHome">
+              <i class="fas fa-plus"></i>
+            </button>
           </div>
-          <button class="enter-btn add-btn" aria-label="Add repo" @click.stop="goHome">
-            <i class="fas fa-plus"></i>
-          </button>
+
+          <!-- History tiles -->
+          <div
+            v-for="(item, index) in groupedWikis"
+            :key="`${item.owner}/${item.repo}`"
+            class="repo-card"
+            :style="{ animationDelay: `${(index + 1) * 0.05}s` }"
+            @click="goDetail(item)"
+          >
+            <div class="repo-main">
+              <h2 class="repo-name" :title="`${item.owner} / ${item.repo}`">
+                {{ item.owner }} / {{ item.repo }}
+              </h2>
+              <div class="repo-footer">
+                <div class="mode-selector-wrapper">
+                  <div class="mode-toggle">
+                    <button
+                      v-for="mode in ['sub', 'moe']"
+                      :key="mode"
+                      class="mode-btn"
+                      :class="{
+                        active: item.selectedMode === mode,
+                        available: item.modes.includes(mode),
+                      }"
+                      @click.stop="selectMode(item, mode)"
+                      :disabled="!item.modes.includes(mode)"
+                    >
+                      {{ mode.toUpperCase() }}
+                    </button>
+                  </div>
+                </div>
+                <p class="repo-meta">
+                  {{ item.currentInfo?.total_files || 0 }} files ·
+                  <span class="time">{{ formatTime(item.currentInfo?.generated_at) }}</span>
+                </p>
+              </div>
+            </div>
+            <button class="enter-btn" aria-label="Open repo" @click.stop="goDetail(item)">
+              <i class="fas fa-arrow-right"></i>
+            </button>
+            <button
+              class="delete-btn"
+              :class="{ deleting: isDeleting(item) }"
+              :disabled="isDeleting(item)"
+              :title="isDeleting(item) ? 'Deleting repo' : 'Delete repo'"
+              aria-label="Delete repo"
+              @click.stop="openDeleteConfirm(item)"
+            >
+              <i :class="isDeleting(item) ? 'fas fa-spinner fa-spin' : 'fas fa-trash'"></i>
+            </button>
+          </div>
         </div>
+      </template>
+    </div>
 
-        <!-- History tiles -->
-        <div
-          v-for="(item, index) in groupedWikis"
-          :key="`${item.owner}/${item.repo}`"
-          class="repo-card"
-          :style="{ animationDelay: `${(index + 1) * 0.05}s` }"
-          @click="goDetail(item)"
-        >
-          <div class="repo-main">
-            <h2 class="repo-name" :title="`${item.owner} / ${item.repo}`">
-              {{ item.owner }} / {{ item.repo }}
-            </h2>
-            <div class="repo-footer">
-              <div class="mode-selector-wrapper">
-                <div class="mode-toggle">
-                  <button
-                    v-for="mode in ['sub', 'moe']"
-                    :key="mode"
-                    class="mode-btn"
-                    :class="{
-                      active: item.selectedMode === mode,
-                      available: item.modes.includes(mode),
-                    }"
-                    @click.stop="selectMode(item, mode)"
-                    :disabled="!item.modes.includes(mode)"
-                  >
-                    {{ mode.toUpperCase() }}
-                  </button>
-                </div>
-              </div>
-              <p class="repo-meta">
-                {{ item.currentInfo?.total_files || 0 }} files ·
-                <span class="time">{{ formatTime(item.currentInfo?.generated_at) }}</span>
-              </p>
-            </div>
-          </div>
-          <button class="enter-btn" aria-label="Open repo" @click.stop="goDetail(item)">
-            <i class="fas fa-arrow-right"></i>
+    <div v-if="deleteTarget" class="modal-backdrop" @click.self="closeDeleteConfirm">
+      <div class="confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="delete-title">
+        <h2 id="delete-title">Delete repository docs?</h2>
+        <p>
+          {{ deleteTarget.owner }} / {{ deleteTarget.repo }} 的 SUB/MOE 文档、本地仓库和
+          RAG 索引都会被删除。
+        </p>
+        <div class="dialog-actions">
+          <button class="cancel-btn" :disabled="isDeleting(deleteTarget)" @click="closeDeleteConfirm">
+            Cancel
+          </button>
+          <button class="confirm-delete-btn" :disabled="isDeleting(deleteTarget)" @click="confirmDelete">
+            <i
+              :class="isDeleting(deleteTarget) ? 'fas fa-spinner fa-spin' : 'fas fa-trash'"
+            ></i>
+            Delete
           </button>
         </div>
       </div>
@@ -82,7 +117,7 @@
 import { onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import TopControls from '../components/TopControls.vue'
-import { listDocs, type BaseResponse } from '../utils/request'
+import { deleteRepoDocs, listDocs, type BaseResponse } from '../utils/request'
 
 interface WikiItem {
   owner: string
@@ -116,10 +151,16 @@ const wikis = ref<WikiItem[]>([])
 const groupedWikis = ref<GroupedWikiItem[]>([])
 const loading = ref(false)
 const error = ref('')
+const notice = ref('')
+const deletingKeys = ref<Set<string>>(new Set())
+const deleteTarget = ref<GroupedWikiItem | null>(null)
+
+const repoKey = (owner: string, repo: string) => `${owner}_${repo}`
 
 const fetchHistory = async () => {
   loading.value = true
   error.value = ''
+  notice.value = ''
   try {
     const res: BaseResponse<ListData> = await listDocs()
     if (res.code !== 200) {
@@ -139,6 +180,7 @@ const groupWikisByRepo = () => {
   const grouped = new Map<string, GroupedWikiItem>()
 
   for (const wiki of wikis.value) {
+    if (wiki.total_files <= 0) continue
     const key = `${wiki.owner}_${wiki.repo}`
 
     if (!grouped.has(key)) {
@@ -154,11 +196,10 @@ const groupWikisByRepo = () => {
 
     const item = grouped.get(key)!
 
-    // Only add modes that have documents (total_files > 0)
-    if (wiki.total_files > 0) {
+    if (!item.modes.includes(wiki.mode)) {
       item.modes.push(wiki.mode)
-      item.allModes[wiki.mode as 'sub' | 'moe'] = wiki
     }
+    item.allModes[wiki.mode as 'sub' | 'moe'] = wiki
   }
 
   // Set default selected mode for each grouped item (prefer sub if available, otherwise moe)
@@ -183,7 +224,7 @@ const groupWikisByRepo = () => {
     item.currentInfo = item.allModes[item.selectedMode] || null
   })
 
-  groupedWikis.value = Array.from(grouped.values())
+  groupedWikis.value = Array.from(grouped.values()).filter((item) => item.modes.length > 0)
 }
 
 const selectMode = (item: GroupedWikiItem, mode: string) => {
@@ -197,7 +238,7 @@ const goDetail = (item: GroupedWikiItem) => {
   router.push({
     name: 'RepoDetail',
     params: { repoId: `${item.owner}_${item.repo}` },
-    query: { mode: item.selectedMode },
+    query: { mode: item.selectedMode, source: 'history' },
   })
 }
 
@@ -210,6 +251,67 @@ const formatTime = (iso: string | undefined) => {
   const d = new Date(iso)
   if (Number.isNaN(d.getTime())) return iso
   return d.toLocaleString()
+}
+
+const isDeleting = (item: GroupedWikiItem) => deletingKeys.value.has(repoKey(item.owner, item.repo))
+
+const openDeleteConfirm = (item: GroupedWikiItem) => {
+  if (isDeleting(item)) return
+  error.value = ''
+  notice.value = ''
+  deleteTarget.value = item
+}
+
+const closeDeleteConfirm = () => {
+  if (deleteTarget.value && isDeleting(deleteTarget.value)) return
+  deleteTarget.value = null
+}
+
+const setDeleting = (item: GroupedWikiItem, value: boolean) => {
+  const next = new Set(deletingKeys.value)
+  const key = repoKey(item.owner, item.repo)
+  if (value) {
+    next.add(key)
+  } else {
+    next.delete(key)
+  }
+  deletingKeys.value = next
+}
+
+const removeRepoFromHistory = (item: GroupedWikiItem) => {
+  const key = repoKey(item.owner, item.repo)
+  wikis.value = wikis.value.filter((wiki) => repoKey(wiki.owner, wiki.repo) !== key)
+  groupedWikis.value = groupedWikis.value.filter((wiki) => repoKey(wiki.owner, wiki.repo) !== key)
+}
+
+const confirmDelete = async () => {
+  const target = deleteTarget.value
+  if (!target || isDeleting(target)) return
+
+  setDeleting(target, true)
+  error.value = ''
+  notice.value = ''
+
+  try {
+    const res = await deleteRepoDocs(target.owner, target.repo)
+    if (res.code !== 200) {
+      throw new Error(res.message || 'Delete failed')
+    }
+
+    removeRepoFromHistory(target)
+    const deletedCount = res.data?.deleted_paths?.length || 0
+    notice.value =
+      deletedCount > 0
+        ? '仓库文档和本地文件已删除。'
+        : '本地文件已不存在，已从列表清理。'
+    deleteTarget.value = null
+  } catch (err) {
+    console.error(err)
+    const message = err instanceof Error ? err.message : 'Delete failed'
+    error.value = `删除仓库失败：${message}`
+  } finally {
+    setDeleting(target, false)
+  }
 }
 
 onMounted(() => {
@@ -256,6 +358,11 @@ onMounted(() => {
   color: #ff6b6b;
 }
 
+.status-text.notice {
+  color: #2f9e44;
+  padding: 12px 0 20px;
+}
+
 .grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
@@ -274,6 +381,7 @@ onMounted(() => {
 }
 
 .repo-card {
+  position: relative;
   background: var(--card-bg);
   border: 1px solid var(--border-color);
   border-radius: 12px;
@@ -400,6 +508,38 @@ onMounted(() => {
   margin-top: 0;
 }
 
+.delete-btn {
+  position: absolute;
+  right: 20px;
+  bottom: 18px;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: 1px solid var(--border-color);
+  background: transparent;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  color: var(--subtitle-color);
+  transition: all 0.2s ease;
+}
+
+.delete-btn:hover:not(:disabled) {
+  color: #dc2626;
+  background: rgba(220, 38, 38, 0.08);
+  border-color: rgba(220, 38, 38, 0.35);
+}
+
+.delete-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.7;
+}
+
+.delete-btn.deleting {
+  color: var(--text-color);
+}
+
 .repo-card:hover .enter-btn {
   background: var(--card-bg);
 }
@@ -486,5 +626,77 @@ onMounted(() => {
   opacity: 1;
   background: var(--card-bg);
   transform: translateY(-0.5px);
+}
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1500;
+  background: rgba(0, 0, 0, 0.35);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+}
+
+.confirm-dialog {
+  width: min(420px, 100%);
+  background: var(--card-bg);
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.22);
+  padding: 22px;
+  color: var(--text-color);
+}
+
+.confirm-dialog h2 {
+  margin: 0 0 10px;
+  font-size: 18px;
+  line-height: 1.3;
+}
+
+.confirm-dialog p {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.6;
+  color: var(--secondary-text);
+}
+
+.dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 22px;
+}
+
+.cancel-btn,
+.confirm-delete-btn {
+  height: 34px;
+  padding: 0 14px;
+  border-radius: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  border: 1px solid var(--border-color);
+}
+
+.cancel-btn {
+  background: transparent;
+  color: var(--text-color);
+}
+
+.confirm-delete-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  background: #dc2626;
+  border-color: #dc2626;
+  color: white;
+}
+
+.cancel-btn:disabled,
+.confirm-delete-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.65;
 }
 </style>

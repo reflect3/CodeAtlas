@@ -210,6 +210,8 @@ const generationMode = computed<'sub' | 'moe'>(() => {
   return 'sub'
 })
 
+const openedFromHistory = computed(() => route.query.source === 'history')
+
 const owner = computed(() => {
   if (!repoId.value) return ''
   const parts = String(repoId.value).split('_')
@@ -889,19 +891,30 @@ async function initializeDocumentation(section: TocSection) {
     isStreaming.value = true
 
     const response = await getWikiFiles(section.owner, section.repo, generationMode.value)
+    const files = response.data?.files || []
 
-    if (response.code === 200 && response.data.files.length > 0) {
+    if (response.code === 200 && files.length > 0) {
       // Documentation exists, load it directly
       currentProgress.value = 100
       progressLogs.value.push('✅ Documentation loaded')
       const index = findSectionIndexById(section.id)
       if (index >= 0 && tocSections.value[index]) {
-        tocSections.value[index].items = buildTocItems(response.data.files)
+        tocSections.value[index].items = buildTocItems(files)
       }
       const firstFile = findFirstMarkdownFile(section.items)
       if (firstFile) {
         await selectItemByNode(firstFile)
       }
+      isStreaming.value = false
+    } else if (openedFromHistory.value) {
+      currentProgress.value = 0
+      progressLogs.value = ['本地文档已不存在，请返回历史页刷新。']
+      docContent.value =
+        '<h3>文档已不存在</h3><p>这个历史记录对应的本地文档已经被删除或移动。请返回历史页刷新列表，或从首页重新生成文档。</p><p><a href="/history">返回历史页</a></p>'
+      tocSections.value = tocSections.value.map((item) =>
+        item.id === section.id ? { ...item, items: [] } : item
+      )
+      selectedUrl.value = null
       isStreaming.value = false
     } else {
       // No documentation found, trigger generation
@@ -910,6 +923,14 @@ async function initializeDocumentation(section: TocSection) {
     }
   } catch (error) {
     console.error('Check existing documentation error:', error)
+    if (openedFromHistory.value) {
+      currentProgress.value = 0
+      progressLogs.value = ['检查本地文档失败，请返回历史页刷新后重试。']
+      docContent.value =
+        '<h3>无法加载历史文档</h3><p>当前历史记录暂时无法读取。请返回历史页刷新列表，或从首页重新生成文档。</p><p><a href="/history">返回历史页</a></p>'
+      isStreaming.value = false
+      return
+    }
     progressLogs.value.push('⚠️ Failed to check documentation, generating new one...')
     await loadDocumentation(section, false)
   }

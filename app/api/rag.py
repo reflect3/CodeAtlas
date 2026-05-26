@@ -1,8 +1,10 @@
+import traceback
+
 from fastapi import APIRouter, Body, Depends
 from fastapi.responses import StreamingResponse
 
 from app.models.common import BaseResponse
-from app.models.rag import RAGQueryRequest
+from app.models.rag import RAGQueryRequest, RAGStreamStepData
 from app.services.rag_service import RAGService
 
 
@@ -36,8 +38,18 @@ async def ask_repository_question_stream(
     # Ask a question about a specific repository using RAG with SSE streaming
 
     def event_generator():
-        for item in rag_service.stream(request):
-            yield f"data: {BaseResponse(message='RAG update', code=200, data=item).model_dump_json()}\n\n"
+        try:
+            for item in rag_service.stream(request):
+                yield f"data: {BaseResponse(message='RAG update', code=200, data=item).model_dump_json()}\n\n"
+        except Exception as exc:
+            traceback.print_exc()
+            error_item = RAGStreamStepData(
+                answer=f"RAG request failed: {type(exc).__name__}: {exc}",
+                delta=None,
+                node="Error",
+                sources=[],
+            )
+            yield f"data: {BaseResponse(message='RAG error', code=500, data=error_item).model_dump_json()}\n\n"
 
     return StreamingResponse(
         event_generator(),

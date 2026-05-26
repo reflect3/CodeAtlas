@@ -67,6 +67,20 @@ class ListWikisResponseData(BaseModel):
     total_wikis: int = Field(0, description="Total number of wikis")
 
 
+class DeleteRepoResponseData(BaseModel):
+    owner: str = Field(..., description="Repository owner")
+    repo: str = Field(..., description="Repository name")
+    deleted_paths: List[str] = Field(
+        default_factory=list, description="Local paths deleted by the request"
+    )
+    missing_paths: List[str] = Field(
+        default_factory=list, description="Local paths that were already absent"
+    )
+    failed_paths: List[str] = Field(
+        default_factory=list, description="Local paths that failed to delete"
+    )
+
+
 class WikiFilesResponse(BaseModel):
     """Response model for querying currently generated wiki files"""
 

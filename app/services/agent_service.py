@@ -1,6 +1,8 @@
 from typing import List, Optional
 from datetime import datetime
 import os
+import re
+import shutil
 
 from app.models.agents import (
     GenerateRequest,
@@ -9,17 +11,17 @@ from app.models.agents import (
     WikiItem,
     ListWikisResponseData,
     AgentMode,
+    DeleteRepoResponseData,
 )
-from agents.sub_graph.parent import ParentGraphBuilder
-from agents.moe_agent.moe_agent import MoeAgent
-from config import CONFIG
-from utils.repo import clone_repo, pull_repo
 
 
 class AgentService:
+    _SAFE_REPO_PART = re.compile(r"^[A-Za-z0-9_.-]+$")
 
     def __init__(self):
         self.wiki_root = "./.wikis"
+        self.repo_root = "./.repos"
+        self.chroma_root = "./.chroma_dbs"
         # Create subdirectories for different modes
         os.makedirs(os.path.join(self.wiki_root, "sub"), exist_ok=True)
         os.makedirs(os.path.join(self.wiki_root, "moe"), exist_ok=True)
@@ -30,7 +32,10 @@ class AgentService:
         # Check for existing wiki documentation based on request and mode
         if request.need_update:
             return None
-        return self.get_wiki_info(request.owner, request.repo, mode)
+        wiki_info = self.get_wiki_info(request.owner, request.repo, mode)
+        if wiki_info and wiki_info.total_files > 0:
+            return wiki_info
+        return None
 
     def get_wiki_info(
         self, owner: str, repo: str, mode: AgentMode
@@ -83,11 +88,12 @@ class AgentService:
 
     def preprocess_repo(self, request: GenerateRequest) -> bool:
         # Preprocess the repository for documentation generation
-        repo_root = "./.repos"
         repo_dir = f"{request.owner}_{request.repo}"
-        repo_path = os.path.join(repo_root, repo_dir)
+        repo_path = os.path.join(self.repo_root, repo_dir)
 
         try:
+            from utils.repo import clone_repo, pull_repo
+
             cloned = clone_repo(
                 platform=request.platform,
                 owner=request.owner,
@@ -120,10 +126,78 @@ class AgentService:
 
         return True
 
+    def delete_repository_files(self, owner: str, repo: str) -> DeleteRepoResponseData:
+        """Delete generated docs, cloned repo, and RAG indexes for a repository.
+
+        The operation is idempotent: paths that are already gone are reported as
+        missing instead of raising an error.
+        """
+        self._validate_repo_part(owner, "owner")
+        self._validate_repo_part(repo, "repo")
+
+        repo_dir = f"{owner}_{repo}"
+        targets = [
+            self._safe_join(self.wiki_root, "sub", repo_dir),
+            self._safe_join(self.wiki_root, "moe", repo_dir),
+            self._safe_join(self.repo_root, repo_dir),
+            self._safe_join(self.chroma_root, repo_dir),
+        ]
+
+        deleted_paths: List[str] = []
+        missing_paths: List[str] = []
+        failed_paths: List[str] = []
+
+        for path in targets:
+            if not os.path.lexists(path):
+                missing_paths.append(path)
+                continue
+
+            try:
+                if os.path.isdir(path) and not os.path.islink(path):
+                    shutil.rmtree(path)
+                else:
+                    os.remove(path)
+                deleted_paths.append(path)
+            except OSError:
+                failed_paths.append(path)
+
+        return DeleteRepoResponseData(
+            owner=owner,
+            repo=repo,
+            deleted_paths=deleted_paths,
+            missing_paths=missing_paths,
+            failed_paths=failed_paths,
+        )
+
+    def _validate_repo_part(self, value: str, field_name: str) -> None:
+        if not value or value in {".", ".."} or ".." in value:
+            raise ValueError(f"Invalid repository {field_name}.")
+        if "/" in value or "\\" in value:
+            raise ValueError(f"Invalid repository {field_name}.")
+        if not self._SAFE_REPO_PART.fullmatch(value):
+            raise ValueError(f"Invalid repository {field_name}.")
+
+    @staticmethod
+    def _safe_join(root: str, *parts: str) -> str:
+        root_abs = os.path.abspath(root)
+        target = os.path.abspath(os.path.join(root_abs, *parts))
+
+        try:
+            common = os.path.commonpath([root_abs, target])
+        except ValueError as exc:
+            raise ValueError("Resolved delete path is outside allowed roots.") from exc
+
+        if common != root_abs or target == root_abs:
+            raise ValueError("Resolved delete path is outside allowed roots.")
+
+        return target
+
     def generate_documentation(
         self, mode: AgentMode, request: GenerateRequest, progress_callback=None
     ) -> GenerateResponseData:
         """Generate documentation using the specified agent mode."""
+        from config import CONFIG
+
         CONFIG.display()
 
         # Dispatch to specific agent method based on mode
@@ -171,6 +245,8 @@ class AgentService:
         }
         config = {"configurable": {"thread_id": f"wiki-generation-{date}"}}
 
+        from agents.sub_graph.parent import ParentGraphBuilder
+
         parent_graph_builder = ParentGraphBuilder(branch_mode=request.branch_mode)
 
         if progress_callback:
@@ -191,6 +267,9 @@ class AgentService:
         wiki_path = os.path.join(
             self.wiki_root, "moe", f"{request.owner}_{request.repo}"
         )
+
+        from agents.moe_agent.moe_agent import MoeAgent
+
         moe_agent = MoeAgent(
             owner=request.owner, repo_name=request.repo, wiki_path=wiki_path
         )
@@ -243,6 +322,8 @@ class AgentService:
 
                 # Count files in the directory
                 total_files = sum(len(files) for _, _, files in os.walk(item_path))
+                if total_files <= 0:
+                    continue
 
                 wiki_url = f"/wikis/{mode_str}/{item}"
 
