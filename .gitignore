@@ -31,6 +31,7 @@ venv/
 env/
 ENV/
 .uv/
+__pypackages__/
 
 # Local configuration and secrets
 .env
@@ -43,6 +44,7 @@ ENV/
 .wikis/
 .logs/
 .cache/
+.tasks/
 .tmp/
 .graphs/
 .chroma_dbs/
@@ -50,17 +52,21 @@ ENV/
 evaluation_results/
 evaluation_results*.out
 *.log
+docs/wiki/
 
 # Frontend
 node_modules/
 web/node_modules/
 web/dist/
+web/dist-ssr/
 web/.vite/
 web/.cache/
 web/coverage/
 .vite/
 dist/
 coverage/
+*.tsbuildinfo
+.eslintcache
 web/package-lock.json
 npm-debug.log*
 yarn-debug.log*
@@ -75,10 +81,14 @@ pnpm-debug.log*
 display/_book/
 display/SUMMARY.md
 
-# Local agent/Codex workspace files
-.agents/
+# Local AI workspace files
+.claude/
 .codex/
-skills/
+/skills/
+.trellis/
+.agents/
+AGENTS.md
+
 
 # Editors and OS files
 .vscode/
@@ -88,3 +98,5 @@ skills/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+.ipynb

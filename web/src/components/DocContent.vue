@@ -7,7 +7,8 @@
         v-if="isStreaming && progressLogs.length > 0"
         :progress="progress"
         :logs="progressLogs"
-        :isMini="hasLoadedAnyFile"
+        :isMini="progressIsMini"
+        @activate="emit('progress-activate')"
       />
       <div v-html="content"></div>
     </div>
@@ -24,6 +25,7 @@ interface Props {
   progressLogs?: string[]
   progress?: number
   hasLoadedAnyFile: boolean
+  progressIsMini?: boolean
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -31,6 +33,7 @@ const props = withDefaults(defineProps<Props>(), {
   progressLogs: () => [],
   progress: 0,
   hasLoadedAnyFile: false,
+  progressIsMini: false,
 })
 
 const docInnerRef = ref<HTMLElement | null>(null)
@@ -48,6 +51,7 @@ const updateFades = () => {
 
 const emit = defineEmits<{
   (e: 'scroll', event: Event): void
+  (e: 'progress-activate'): void
 }>()
 
 const updateTitle = () => {

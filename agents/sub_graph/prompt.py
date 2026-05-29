@@ -162,7 +162,7 @@ class CodePrompt:
                 - Base ALL statements strictly on the "Tree Sitter Analysis Result" and "File Content Summary" provided below.
                 - Do NOT invent undocumented APIs, behaviors, modules, or external systems.
                 - Do NOT guess about performance characteristics, security properties, or side effects unless they are clearly indicated in the inputs.
-
+                - Write all generated documentation in Simplified Chinese. Keep code identifiers, file paths, API names, class/function names, and configuration keys in their original language.
                 Data:
                 - Tree Sitter Analysis Result:
                 {analysis}
@@ -202,6 +202,7 @@ class RepoPrompt:
                 - Output ONLY the final markdown document, starting directly with the title line
                 - Do NOT include explanations, comments, or meta-text about what you are doing
                 - Do NOT include phrases like "Here is", "Of course", "I will", etc.
+                - Write all generated documentation in Simplified Chinese. Keep code identifiers, file paths, API names, class/function names, and configuration keys in their original language.
                 - Do NOT wrap the result in quotes, JSON, or any extra formatting
                 """
             ).strip(),

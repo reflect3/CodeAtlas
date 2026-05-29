@@ -51,10 +51,12 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 
+type RagMode = 'fast' | 'smart' | 'cite'
+
 interface Props {
   modelValue: string
   placeholder?: string
-  mode?: 'fast' | 'smart'
+  mode?: RagMode
   isLoading?: boolean
 }
 
@@ -68,19 +70,21 @@ const emit = defineEmits<{
   (e: 'update:modelValue', value: string): void
   (e: 'send'): void
   (e: 'new-repo'): void
-  (e: 'update:mode', value: 'fast' | 'smart'): void
-  (e: 'mode-change', value: 'fast' | 'smart'): void
+  (e: 'update:mode', value: RagMode): void
+  (e: 'mode-change', value: RagMode): void
   (e: 'abort'): void
 }>()
 
 const showModeMenu = ref(false)
-const selectedMode = ref<'fast' | 'smart'>(props.mode === 'smart' ? 'smart' : 'fast')
+const selectedMode = ref<RagMode>(
+  props.mode === 'smart' || props.mode === 'cite' ? props.mode : 'fast'
+)
 
 // sync the external mode to the local selected state
 watch(
   () => props.mode,
   (newMode) => {
-    if (newMode === 'fast' || newMode === 'smart') {
+    if (newMode === 'fast' || newMode === 'smart' || newMode === 'cite') {
       selectedMode.value = newMode
     }
   }
@@ -89,6 +93,7 @@ watch(
 const modeOptions = [
   { value: 'fast' as const, label: 'Fast' },
   { value: 'smart' as const, label: 'Smart' },
+  { value: 'cite' as const, label: 'Cite' },
 ]
 
 const currentModeLabel = computed(
@@ -111,7 +116,7 @@ const handleNewRepo = () => {
   emit('new-repo')
 }
 
-const selectMode = (value: 'fast' | 'smart') => {
+const selectMode = (value: RagMode) => {
   // if the value is the same as the selected mode, don't do anything
   if (value === selectedMode.value) {
     showModeMenu.value = false
@@ -261,6 +266,9 @@ const handleAbort = () => {
 }
 .mode-option:nth-child(2) {
   animation-delay: 0.1s;
+}
+.mode-option:nth-child(3) {
+  animation-delay: 0.15s;
 }
 
 .mode-option:last-child {

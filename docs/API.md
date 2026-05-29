@@ -189,10 +189,19 @@ Ask a question about a specific repository using Retrieval-Augmented Generation 
   "owner": "string", // Repository owner (required)
   "repo": "string", // Repository name (required)
   "platform": "github", // Platform (optional, default: "github")
-  "mode": "fast", // RAG mode: "fast" (default) or "smart"
+  "mode": "fast", // RAG QA mode: "fast" (default), "smart", or "cite"
+  "doc_mode": "sub", // Published wiki document mode: "sub" or "moe"
+  "session_id": "browser-session-id", // Optional browser-managed id
+  "history": [
+    { "role": "user", "content": "Previous question" },
+    { "role": "assistant", "content": "Previous answer" }
+  ],
   "question": "string" // User question about the repository (required)
 }
 ```
+
+`mode` controls the question-answering strategy. `doc_mode` selects which published wiki tree is queried.
+The backend only uses the latest 20 `history` messages and truncates each message to 4000 characters.
 
 #### Response
 
@@ -202,7 +211,16 @@ Ask a question about a specific repository using Retrieval-Augmented Generation 
   "code": 200,
   "data": {
     "answer": "string", // Model-generated answer based on repository wiki and code
-    "sources": ["string"] // Optional list of referenced document sources used to answer
+    "sources": ["string"], // Compatibility field containing referenced source paths
+    "references": [
+      {
+        "id": "S1",
+        "title": "Overview",
+        "path": "README.md",
+        "url": "/wikis/sub/github_owner_repo/README.md",
+        "doc_mode": "sub"
+      }
+    ]
   }
 }
 ```
@@ -229,8 +247,19 @@ data: {
   "code": 200,
   "data": {
     "answer": "string",
+    "delta": "string",
     "node": "string", // Current node name, e.g. "Intent" / "Rewrite" / "Retrieve" / "Judge" / "Generate"
-    "sources": ["string"] // Optional list of referenced document sources accumulated so far
+    "sources": ["string"],
+    "references": [
+      {
+        "id": "S1",
+        "title": "Overview",
+        "path": "README.md",
+        "url": "/wikis/sub/github_owner_repo/README.md",
+        "doc_mode": "sub"
+      }
+    ],
+    "error": null
   }
 }
 ```
@@ -238,6 +267,7 @@ data: {
 > Note:
 > - The `answer` field may be empty for intermediate events, and will contain the latest generated answer when available.
 > - The `node` field indicates the current node in the RAG graph, which can be used to show progress (e.g. intent recognition / rewrite question / retrieve / evaluate / generate answer).
+> - Business errors are returned as SSE events with `node: "Error"` and a structured `error` object.
 
 ## Error Handling
 
@@ -288,7 +318,10 @@ curl -X POST http://localhost:8000/api/v1/rag/ask \
     "owner": "facebook",
     "repo": "zstd",
     "platform": "github",
-    "mode": "fast",
+    "mode": "cite",
+    "doc_mode": "sub",
+    "session_id": "tab-123",
+    "history": [],
     "question": "What does this repository do?"
   }'
 ```
@@ -309,6 +342,9 @@ curl -N http://localhost:8000/api/v1/rag/ask-stream \
     "repo": "zstd",
     "platform": "github",
     "mode": "fast",
+    "doc_mode": "moe",
+    "session_id": "tab-123",
+    "history": [],
     "question": "Where is the main entrypoint of this project?"
   }'
 ```

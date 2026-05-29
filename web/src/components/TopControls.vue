@@ -2,6 +2,7 @@
   <div class="top-controls">
     <ThemeToggle />
     <!-- <HomeButton /> -->
+    <TaskCenterButton />
     <HistoryButton />
   </div>
 </template>
@@ -9,6 +10,7 @@
 <script setup lang="ts">
 import ThemeToggle from './ThemeToggle.vue'
 import HistoryButton from './HistoryButton.vue'
+import TaskCenterButton from './TaskCenterButton.vue'
 </script>
 
 <style scoped>

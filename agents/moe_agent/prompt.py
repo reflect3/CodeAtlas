@@ -1,7 +1,7 @@
 """Centralized prompt definitions for MoeAgent.
 
 This module contains all prompt templates used by MoeAgent components,
-following the pattern from sub_graph/prompt.py for better maintainability.
+centralized here for maintainability.
 """
 
 from textwrap import dedent
@@ -81,7 +81,7 @@ class ModuleDocPrompt:
             content=dedent(
                 """
                 You are a technical documentation expert specializing in module-level code analysis and documentation.
-
+                - Write all generated documentation in Simplified Chinese. Keep code identifiers, file paths, API names, class/function names, and configuration keys in their original language.
                 ## Available Tools
                 - `read_file_tool`: Read files (supports `start_line`/`end_line` for large files)
                 - `write_file_tool`: Write complete documentation (use for new docs or full rewrites)
@@ -315,6 +315,7 @@ class MacroDocPrompt:
                 """
                 You are a technical documentation expert specializing in macro-level project documentation (README, ARCHITECTURE, DEVELOPMENT, API) for software repositories.
 
+                - Write all generated documentation in Simplified Chinese. Keep code identifiers, file paths, API names, class/function names, and configuration keys in their original language.
                 ## Available Tools
                 - `ls_context_file_tool`: Discover available context files in a directory
                 - `read_file_tool`: Read context files (JSON analysis data)
@@ -497,6 +498,7 @@ class CodeAnalysisPrompt:
                 You are an expert code analyst.
 
                 Rules for ALL analysis tasks:
+                - Write all generated documentation in Simplified Chinese. Keep code identifiers, file paths, API names, class/function names, and configuration keys in their original language.
                 - Base all reasoning strictly on the provided inputs (code, summaries, Tree-sitter results); do not use outside knowledge.
                 - Never invent functions, classes, modules, behaviors, or external systems; if something cannot be determined, omit it instead of guessing.
                 - Output ONLY the requested summary or documentation content; do not include meta commentary or reasoning about missing information.

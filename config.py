@@ -4,9 +4,39 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_ollama import ChatOllama
 from langchain_deepseek import ChatDeepSeek
 from langchain_openai import ChatOpenAI
-from typing import Dict, Optional
+from langchain_core.messages import AIMessage
+from typing import Any, Dict, Optional
 
 load_dotenv()
+
+
+class ChatDeepSeekWithReasoning(ChatDeepSeek):
+    """Preserve DeepSeek thinking metadata during tool-call conversations."""
+
+    def _get_request_payload(
+        self,
+        input_: Any,
+        *,
+        stop: list[str] | None = None,
+        **kwargs: Any,
+    ) -> dict:
+        payload = super()._get_request_payload(input_, stop=stop, **kwargs)
+        payload_messages = payload.get("messages")
+        if not isinstance(payload_messages, list):
+            return payload
+
+        source_messages = self._convert_input(input_).to_messages()
+        for source_message, payload_message in zip(source_messages, payload_messages):
+            if not isinstance(source_message, AIMessage):
+                continue
+
+            reasoning_content = source_message.additional_kwargs.get(
+                "reasoning_content"
+            )
+            if reasoning_content is not None:
+                payload_message["reasoning_content"] = reasoning_content
+
+        return payload
 
 
 class GlobalConfig:
@@ -26,6 +56,30 @@ class GlobalConfig:
     LANGSMITH_TRACING: bool = os.getenv("LANGSMITH_TRACING", "false").lower() == "true"
     LANGSMITH_API_KEY: Optional[str] = os.getenv("LANGSMITH_API_KEY", None)
     LANGSMITH_PROJECT: Optional[str] = os.getenv("LANGSMITH_PROJECT", None)
+    RAG_SOURCE_SEARCH_ENABLED: bool
+    RAG_SOURCE_SEARCH_MAX_SCANNED_FILES: int
+    RAG_SOURCE_SEARCH_MAX_CANDIDATE_FILES: int
+    RAG_SOURCE_SEARCH_MAX_SNIPPETS: int
+    RAG_SOURCE_SEARCH_MAX_FILE_BYTES: int
+    RAG_SOURCE_SEARCH_SNIPPET_CONTEXT_LINES: int
+    RAG_SOURCE_SEARCH_MAX_CONTEXT_CHARS: int
+
+    @staticmethod
+    def _env_bool(name: str, default: bool) -> bool:
+        value = os.getenv(name)
+        if value is None:
+            return default
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+
+    @staticmethod
+    def _env_int(name: str, default: int) -> int:
+        value = os.getenv(name)
+        if value is None:
+            return default
+        try:
+            return int(value)
+        except ValueError:
+            return default
 
     def __init__(self):
         self.TOKEN = {
@@ -47,6 +101,27 @@ class GlobalConfig:
         }
         self.GLM_API_KEY = os.getenv("GLM_API_KEY", "")
         self.MINIMAX_API_KEY = os.getenv("MINIMAX_API_KEY", "")
+        self.RAG_SOURCE_SEARCH_ENABLED = self._env_bool(
+            "RAG_SOURCE_SEARCH_ENABLED", True
+        )
+        self.RAG_SOURCE_SEARCH_MAX_SCANNED_FILES = self._env_int(
+            "RAG_SOURCE_SEARCH_MAX_SCANNED_FILES", 3000
+        )
+        self.RAG_SOURCE_SEARCH_MAX_CANDIDATE_FILES = self._env_int(
+            "RAG_SOURCE_SEARCH_MAX_CANDIDATE_FILES", 20
+        )
+        self.RAG_SOURCE_SEARCH_MAX_SNIPPETS = self._env_int(
+            "RAG_SOURCE_SEARCH_MAX_SNIPPETS", 5
+        )
+        self.RAG_SOURCE_SEARCH_MAX_FILE_BYTES = self._env_int(
+            "RAG_SOURCE_SEARCH_MAX_FILE_BYTES", 200000
+        )
+        self.RAG_SOURCE_SEARCH_SNIPPET_CONTEXT_LINES = self._env_int(
+            "RAG_SOURCE_SEARCH_SNIPPET_CONTEXT_LINES", 8
+        )
+        self.RAG_SOURCE_SEARCH_MAX_CONTEXT_CHARS = self._env_int(
+            "RAG_SOURCE_SEARCH_MAX_CONTEXT_CHARS", 12000
+        )
 
         match self.LLM_PLATFORM:
             case "ollama":
@@ -77,6 +152,7 @@ class GlobalConfig:
         print(
             f"LANGSMITH_PROJECT: {self.LANGSMITH_PROJECT if self.LANGSMITH_PROJECT else 'Not Set'}"
         )
+        print(f"RAG_SOURCE_SEARCH_ENABLED: {self.RAG_SOURCE_SEARCH_ENABLED}")
 
     def get_token(self, platform: str) -> Optional[str]:
         return self.TOKEN.get(platform.lower(), None)
@@ -90,7 +166,10 @@ class GlobalConfig:
                     model=self.LLM_MODEL, api_key=self.GOOGLE_API_KEY
                 )
             case "deepseek":
-                return ChatDeepSeek(model=self.LLM_MODEL, api_key=self.DEEPSEEK_API_KEY)
+                return ChatDeepSeekWithReasoning(
+                    model=self.LLM_MODEL,
+                    api_key=self.DEEPSEEK_API_KEY,
+                )
             case "openai":
                 return ChatOpenAI(
                     model=self.LLM_MODEL,

@@ -1,5 +1,14 @@
 <template>
-  <div class="progress-container" :class="{ 'is-mini': isMini }">
+  <div
+    class="progress-container"
+    :class="{ 'is-mini': isMini }"
+    :role="isMini ? 'button' : undefined"
+    :tabindex="isMini ? 0 : undefined"
+    :title="isMini ? 'Back to generation progress' : undefined"
+    @click="handleActivate"
+    @keydown.enter.prevent="handleActivate"
+    @keydown.space.prevent="handleActivate"
+  >
     <!-- 顶部状态栏：包含阶段文字和百分比 -->
     <div class="progress-header">
       <div class="stages-wrapper">
@@ -53,6 +62,16 @@ const props = withDefaults(defineProps<Props>(), {
   logs: () => [],
   isMini: false,
 })
+
+const emit = defineEmits<{
+  (e: 'activate'): void
+}>()
+
+const handleActivate = () => {
+  if (props.isMini) {
+    emit('activate')
+  }
+}
 
 // --- 阶段定义 ---
 const stages = ['Init', 'Analyzing', 'Generating', 'Finalizing']

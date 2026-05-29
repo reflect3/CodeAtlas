@@ -4,14 +4,12 @@
 - **Purpose**: Provide developers a quick start guide, run/build instructions, technical highlights, folder map, and common troubleshooting notes.
 
 ## Quick Start
-- **Prerequisites**: Node.js (recommended 18+), and a package manager (`pnpm` recommended, or `npm` / `yarn`).
+- **Prerequisites**: Node.js (recommended 18+) and pnpm.
 - **Install dependencies**: Run in the `web/` directory (recommended):
 
 ```bash
 cd web
 pnpm install
-# or with npm:
-# npm install
 ```
 
 - **Run locally**: Start the dev server with hot reload:
@@ -37,7 +35,7 @@ pnpm preview     # preview the built output locally
 - `format`: `prettier --write src/**/*.{vue,ts,tsx,js,jsx,json,css,scss}` — format source files.
 - `lint`: `eslint src --ext .ts,.tsx,.js,.jsx,.vue` — run ESLint checks.
 
-(Use `pnpm run <script>` or `npm run <script>`.)
+(Use `pnpm <script>` or `pnpm run <script>`.)
 
 ## Technical highlights
 - **Framework**: Vue 3 (Composition API).

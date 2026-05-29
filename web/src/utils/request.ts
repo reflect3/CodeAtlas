@@ -7,6 +7,7 @@ export interface GenerateRequestParams {
   platform?: string
   need_update?: boolean
   branch_mode?: string
+  update_strategy?: 'auto' | 'full' | 'incremental' | 'analyze_changes'
   mode?: string // Generation mode: "fast" or "smart"
   max_workers?: number
   log?: boolean
@@ -26,11 +27,15 @@ export interface BaseResponse<T = unknown> {
 interface WikiInfo {
   owner: string
   repo: string
+  platform?: string
   wiki_path: string
   wiki_url: string
   total_files: number
   generated_at: string
+  updated_at?: string
   mode: string
+  artifact_key?: string
+  request_key?: string
 }
 
 export interface FileInfo {
@@ -54,12 +59,112 @@ export interface WikiFilesResponse {
   total_files: number
 }
 
+export type TaskStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'canceled'
+
+export interface TaskError {
+  code: string
+  message: string
+  details: Record<string, unknown>
+  retryable: boolean
+}
+
+export interface NormalizedGenerationRequest {
+  platform: string
+  owner: string
+  repo: string
+  doc_mode: 'sub' | 'moe'
+  quality_mode: string
+  analysis_scope: string
+  update_strategy: 'auto' | 'full' | 'incremental' | 'analyze_changes'
+  need_update: boolean
+  agent_max_workers: number
+  log: boolean
+}
+
+export interface GenerationRequestSnapshot {
+  normalized_request: NormalizedGenerationRequest
+  artifact_key: string
+  request_key: string
+  source: string
+  operation_id: string
+  retry_of_task_id?: string | null
+}
+
+export interface TaskRuntimeSnapshot {
+  status: TaskStatus
+  stage: string
+  progress: number
+  message: string
+  logs: string[]
+  cancel_requested: boolean
+  queue_position?: number | null
+  seq: number
+  created_at: string
+  queued_at?: string | null
+  started_at?: string | null
+  finished_at?: string | null
+  updated_at: string
+  duration_ms?: number | null
+  wiki_info?: GenerateResponseData | null
+  error?: TaskError | null
+}
+
+export interface TaskSummary {
+  task_id: string
+  request_snapshot: GenerationRequestSnapshot
+  runtime_snapshot: TaskRuntimeSnapshot
+}
+
+export interface TaskDetail extends TaskSummary {
+  recent_logs: string[]
+  logs_truncated: boolean
+}
+
+export interface CreateTaskResponse {
+  task_id: string
+  task: TaskSummary
+  cache_hit: boolean
+  existing_task_id?: string | null
+}
+
+export interface ListGenerationTasksResponse {
+  tasks: TaskSummary[]
+  total_tasks: number
+  limit: number
+  has_more: boolean
+}
+
+export interface GenerationTaskEvent {
+  seq: number
+  event: string
+  at: string
+  data: Record<string, unknown>
+}
+
+export interface RetryGenerationTaskRequest {
+  need_update?: boolean
+  quality_mode?: string
+  analysis_scope?: string
+  update_strategy?: 'auto' | 'full' | 'incremental' | 'analyze_changes'
+  agent_max_workers?: number
+  log?: boolean
+}
+
+export interface PartialWikiResponse {
+  task_id: string
+  status: TaskStatus
+  files: FileInfo[]
+  total_files: number
+  notice: string
+}
+
 export interface DeleteRepoResponseData {
   owner: string
   repo: string
   deleted_paths: string[]
   missing_paths: string[]
   failed_paths: string[]
+  deleted_task_ids: string[]
 }
 
 interface ListResponse {
@@ -68,19 +173,49 @@ interface ListResponse {
 }
 
 // RAG request and response types
+export type RagMode = 'fast' | 'smart' | 'cite'
+export type RagDocMode = 'sub' | 'moe'
+
+export interface RagChatMessage {
+  role: 'user' | 'assistant'
+  content: string
+}
+
+export interface RagSource {
+  id: string
+  title: string
+  path: string
+  url: string
+  doc_mode: RagDocMode
+}
+
+export interface RagErrorData {
+  code: string
+  message: string
+  suggestion: string
+  retryable: boolean
+}
+
 export interface RagAskRequest {
   owner: string
   repo: string
   platform?: string
-  mode?: 'fast' | 'smart'
+  mode?: RagMode
+  doc_mode?: RagDocMode
+  session_id?: string
+  history?: RagChatMessage[]
   question: string
 }
 
 export interface RagAskResponseData {
   answer: string
   delta?: string // Incremental token for streaming output. When present, append to current answer.
+  thinking?: string // Provider-returned thinking/reasoning text, separate from answer.
+  thinking_delta?: string // Incremental thinking/reasoning token for streaming output.
   node?: string // Current node name, e.g. "Intent" / "Rewrite" / "Retrieve" / "Judge" / "Generate"
   sources?: string[] // Referenced document sources used for the answer
+  references?: RagSource[] // Structured referenced wiki sources used for the answer
+  error?: RagErrorData
 }
 
 // Create axios instance
@@ -124,6 +259,60 @@ export const generateDoc = async (
   return request<GenerateResponseData>({ method: 'POST', url: '/agents/generate', data })
 }
 
+export const createGenerationTask = async (
+  data: GenerateRequest
+): Promise<BaseResponse<CreateTaskResponse>> => {
+  return request<CreateTaskResponse>({ method: 'POST', url: '/agents/tasks', data })
+}
+
+export const getGenerationTask = async (taskId: string): Promise<BaseResponse<TaskDetail>> => {
+  return request<TaskDetail>({ method: 'GET', url: `/agents/tasks/${encodeURIComponent(taskId)}` })
+}
+
+export const cancelGenerationTask = async (taskId: string): Promise<BaseResponse<TaskDetail>> => {
+  return request<TaskDetail>({
+    method: 'POST',
+    url: `/agents/tasks/${encodeURIComponent(taskId)}/cancel`,
+  })
+}
+
+export const deleteGenerationTask = async (taskId: string): Promise<BaseResponse<TaskDetail>> => {
+  return request<TaskDetail>({
+    method: 'DELETE',
+    url: `/agents/tasks/${encodeURIComponent(taskId)}`,
+  })
+}
+
+export const retryGenerationTask = async (
+  taskId: string,
+  data?: RetryGenerationTaskRequest
+): Promise<BaseResponse<CreateTaskResponse>> => {
+  return request<CreateTaskResponse>({
+    method: 'POST',
+    url: `/agents/tasks/${encodeURIComponent(taskId)}/retry`,
+    data,
+  })
+}
+
+export const listGenerationTasks = async (
+  limit = 50
+): Promise<BaseResponse<ListGenerationTasksResponse>> => {
+  return request<ListGenerationTasksResponse>({
+    method: 'GET',
+    url: '/agents/tasks',
+    params: { limit },
+  })
+}
+
+export const getPartialWiki = async (
+  taskId: string
+): Promise<BaseResponse<PartialWikiResponse>> => {
+  return request<PartialWikiResponse>({
+    method: 'GET',
+    url: `/agents/tasks/${encodeURIComponent(taskId)}/partial-wiki`,
+  })
+}
+
 export const listDocs = async (): Promise<BaseResponse<ListResponse>> => {
   return request<ListResponse>({ method: 'GET', url: '/agents/list' })
 }
@@ -131,23 +320,118 @@ export const listDocs = async (): Promise<BaseResponse<ListResponse>> => {
 export const getWikiFiles = async (
   owner: string,
   repo: string,
-  mode: 'sub' | 'moe'
+  mode: 'sub' | 'moe',
+  platform = 'github'
 ): Promise<BaseResponse<WikiFilesResponse>> => {
   return request<WikiFilesResponse>({
     method: 'GET',
-    url: `/agents/wikis/${owner}/${repo}`,
-    params: { mode },
+    url: `/agents/wikis/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`,
+    params: { mode, platform },
   })
 }
 
 export const deleteRepoDocs = async (
   owner: string,
-  repo: string
+  repo: string,
+  mode: 'sub' | 'moe' = 'sub',
+  platform = 'github'
 ): Promise<BaseResponse<DeleteRepoResponseData>> => {
   return request<DeleteRepoResponseData>({
     method: 'DELETE',
     url: `/agents/wikis/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`,
+    params: { mode, platform },
   })
+}
+
+export const streamGenerationTaskEvents = async (
+  taskId: string,
+  onEvent: (event: GenerationTaskEvent | { event: 'ping'; data: Record<string, unknown> }) => void,
+  options: { afterSeq?: number; signal?: AbortSignal } = {}
+): Promise<void> => {
+  const baseURL = instance.defaults.baseURL || ''
+  const params = new URLSearchParams()
+  if (typeof options.afterSeq === 'number') {
+    params.set('after_seq', String(options.afterSeq))
+  }
+  const suffix = params.toString() ? `?${params.toString()}` : ''
+  const response = await fetch(
+    `${baseURL}/agents/tasks/${encodeURIComponent(taskId)}/events${suffix}`,
+    {
+      headers: { Accept: 'text/event-stream' },
+      signal: options.signal,
+    }
+  )
+
+  if (!response.ok) {
+    throw new Error(`Task event stream failed with status ${response.status}`)
+  }
+
+  const reader = response.body?.getReader()
+  if (!reader) return
+
+  const decoder = new TextDecoder('utf-8')
+  let buffer = ''
+
+  const emitRaw = (rawEvent: string) => {
+    const lines = rawEvent.split(/\r?\n/)
+    let eventName = 'message'
+    let dataText = ''
+    let eventId: number | null = null
+
+    for (const line of lines) {
+      if (line.startsWith('event:')) eventName = line.slice(6).trim()
+      if (line.startsWith('data:')) dataText += line.slice(5).trim()
+      if (line.startsWith('id:')) {
+        const parsed = Number(line.slice(3).trim())
+        eventId = Number.isFinite(parsed) ? parsed : null
+      }
+    }
+
+    if (!dataText) {
+      onEvent({ event: eventName as 'ping', data: {} })
+      return
+    }
+
+    try {
+      const parsed = JSON.parse(dataText) as Partial<GenerationTaskEvent> & Record<string, unknown>
+      const seq = typeof parsed.seq === 'number' ? parsed.seq : eventId || 0
+      const data =
+        parsed.data && typeof parsed.data === 'object'
+          ? (parsed.data as Record<string, unknown>)
+          : parsed
+      onEvent({
+        seq,
+        event: typeof parsed.event === 'string' ? parsed.event : eventName,
+        at: typeof parsed.at === 'string' ? parsed.at : new Date().toISOString(),
+        data,
+      })
+    } catch (err) {
+      console.debug('Failed to parse task stream payload:', err)
+    }
+  }
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      let boundary = buffer.indexOf('\n\n')
+      while (boundary !== -1) {
+        const rawEvent = buffer.slice(0, boundary).trim()
+        buffer = buffer.slice(boundary + 2)
+        if (rawEvent) emitRaw(rawEvent)
+        boundary = buffer.indexOf('\n\n')
+      }
+    }
+    buffer += decoder.decode()
+    const trailing = buffer.trim()
+    if (trailing) emitRaw(trailing)
+  } catch (err) {
+    if (options.signal?.aborted) return
+    throw err
+  } finally {
+    reader.releaseLock()
+  }
 }
 
 export const generateDocStream = async (

@@ -1,11 +1,8 @@
 from utils.repo import clone_repo, pull_repo
-from agents.wiki_agent import WikiAgent
 from agents.rag_agent import RAGAgent
-from agents.supervisor_agent import SupervisorAgent
 from agents.sub_graph.parent import ParentGraphBuilder
 from config import CONFIG
 from datetime import datetime
-import json
 
 
 def get_mode() -> str:
@@ -79,72 +76,53 @@ def display_book():
     display_root = "display"
     import os
     import subprocess
+    import shutil
 
-    # make sure nvm has been installed
-    # Check if NVM directory exists and nvm.sh file is present
-    nvm_dir = os.path.expanduser("~/.nvm")
-    nvm_sh_path = os.path.join(nvm_dir, "nvm.sh")
+    if not os.path.isdir(wiki_root):
+        raise FileNotFoundError(f"Wiki directory not found: {wiki_root}")
 
-    if not os.path.exists(nvm_sh_path):
-        print("NVM is not installed. Installing...")
-        # install nvm
-        subprocess.run(
-            [
-                "bash",
-                "-c",
-                "curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.1/install.sh | bash",
-            ]
-        )
-        # Install Node.js v10.24.1 after NVM installation
-        subprocess.run(
-            [
-                "bash",
-                "-c",
-                "source ~/.nvm/nvm.sh && nvm install v10.24.1 && nvm use v10.24.1",
-            ]
-        )
-    else:
-        print("NVM is already installed. Using existing installation...")
-        # Ensure Node.js v10.24.1 is available
-        subprocess.run(["bash", "-c", "source ~/.nvm/nvm.sh && nvm use v10.24.1"])
+    def find_command(name: str) -> str | None:
+        return shutil.which(name) or shutil.which(f"{name}.cmd")
 
-    # Check if gitbook is installed globally
-    gitbook_check = subprocess.run(
-        ["bash", "-c", "source ~/.nvm/nvm.sh && nvm use v10.24.1 && which gitbook"],
-        capture_output=True,
-        text=True,
-    )
-
-    if gitbook_check.returncode != 0:
+    gitbook = find_command("gitbook")
+    if not gitbook:
+        npm = find_command("npm")
+        if not npm:
+            raise RuntimeError(
+                "Node.js/npm is required to install gitbook-cli. "
+                "Install Node.js first, then rerun this command."
+            )
         print("GitBook is not installed. Installing...")
-        subprocess.run(
-            [
-                "bash",
-                "-c",
-                "source ~/.nvm/nvm.sh && nvm use v10.24.1 && npm install -g gitbook-cli",
-            ]
-        )
+        subprocess.run([npm, "install", "-g", "gitbook-cli"], check=True)
+        gitbook = find_command("gitbook")
+        if not gitbook:
+            raise RuntimeError(
+                "gitbook-cli installation finished but gitbook was not found on PATH."
+            )
     else:
         print("GitBook is already installed.")
 
-    subprocess.run(["cp", "-r", wiki_root, display_root])
-
-    os.chdir(display_root)
-    subprocess.run(
-        ["bash", "-c", "source ~/.nvm/nvm.sh && nvm use v10.24.1 && gitbook init"]
+    os.makedirs(display_root, exist_ok=True)
+    shutil.copytree(
+        wiki_root,
+        os.path.join(display_root, wiki_root),
+        dirs_exist_ok=True,
     )
 
-    summary_path = "SUMMARY.md"
+    subprocess.run([gitbook, "init"], cwd=display_root, check=True)
+
+    summary_path = os.path.join(display_root, "SUMMARY.md")
     with open(summary_path, "w") as f:
         f.write("# Summary\n\n")
         f.write("* [Introduction](README.md)\n")
-        for repo in os.listdir("."):
-            if os.path.isdir(repo) and repo == wiki_root:
+        for repo in os.listdir(display_root):
+            repo_path = os.path.join(display_root, repo)
+            if os.path.isdir(repo_path) and repo == wiki_root:
                 # Scan for all .md files in the repo directory
-                for root, dirs, files in os.walk(repo):
+                for root, dirs, files in os.walk(repo_path):
                     md_files = [file for file in files if file.endswith(".md")]
                     if md_files:
-                        rel_root = os.path.relpath(root, ".")
+                        rel_root = os.path.relpath(root, display_root)
                         indent_level = rel_root.count(os.sep) - 1
                         indent = "  " * indent_level
                         if rel_root != repo:
@@ -154,14 +132,10 @@ def display_book():
                             md_path = os.path.join(rel_root, md)
                             f.write(f"{indent}  * [{md}]({md_path})\n")
     # gitbook install
-    subprocess.run(
-        ["bash", "-c", "source ~/.nvm/nvm.sh && nvm use v10.24.1 && gitbook install"]
-    )
+    subprocess.run([gitbook, "install"], cwd=display_root, check=True)
 
     # serve the gitbook
-    subprocess.run(
-        ["bash", "-c", "source ~/.nvm/nvm.sh && nvm use v10.24.1 && gitbook serve"]
-    )
+    subprocess.run([gitbook, "serve"], cwd=display_root, check=True)
 
 
 def main():
@@ -176,31 +150,9 @@ def main():
             repo_name = get_repo_name()
             print(f"Mode: {mode}, Repository: {repo_name}")
             # 2.1 check if repo exists locally, if not, clone it
-            platform, owner, repo, repo_path = preprocess_repo(repo_name)
-            # 3.1 check if wiki files have been generated, if not, generate them
-            wiki_path = f"./.wikis/{owner}_{repo}"
+            platform, owner, repo, _repo_path = preprocess_repo(repo_name)
 
-            # method 1: wiki agent directly generate wiki files
-            # wiki_agent initialization
-            # wiki_agent = WikiAgent(repo_path=repo_path, wiki_path=wiki_path)
-            # wiki_agent.run()
-
-            # method 2: use supervisor agent to manage the process (including repo info collect, code analysis, doc generation, wiki generation, etc.)
-            # supervisor = SupervisorAgent(
-            #     repo_path=repo_path,
-            #     wiki_path=wiki_path,
-            #     owner=owner,
-            #     repo_name=repo,
-            # )
-
-            # # Run with intelligent file selection
-            # result = supervisor.generate(
-            #     max_files=30,  # Select up to 30 important files
-            #     batch_size=10,  # Process 10 files per batch
-            #     max_workers=3,  # Use 3 parallel workers
-            # )
-
-            # method 3: use sub-graph agent to build code graph and generate wiki files
+            # use sub-graph agent to build code graph and generate wiki files
             parent_graph_builder = ParentGraphBuilder(branch_mode="all")
             date = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
             parent_graph_builder.run(

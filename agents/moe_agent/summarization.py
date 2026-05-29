@@ -149,12 +149,31 @@ class ConversationSummarizer:
             return 0
 
         target_cutoff = len(messages) - self.messages_to_keep
+        required_reasoning_index = self._find_first_required_reasoning_index(messages)
+        if required_reasoning_index is not None:
+            target_cutoff = min(target_cutoff, required_reasoning_index)
 
         for i in range(target_cutoff, -1, -1):
             if self._is_safe_cutoff_point(messages, i):
                 return i
 
         return 0
+
+    def _find_first_required_reasoning_index(
+        self, messages: list[AnyMessage]
+    ) -> int | None:
+        """Find the first DeepSeek thinking tool-call message that must be retained."""
+        for index, message in enumerate(messages):
+            if self._has_required_reasoning_content(message):
+                return index
+        return None
+
+    def _has_required_reasoning_content(self, message: AnyMessage) -> bool:
+        return (
+            self._has_tool_calls(message)
+            and isinstance(message, AIMessage)
+            and message.additional_kwargs.get("reasoning_content") is not None
+        )
 
     def _is_safe_cutoff_point(
         self, messages: list[AnyMessage], cutoff_index: int

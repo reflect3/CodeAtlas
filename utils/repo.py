@@ -1,8 +1,104 @@
 from github import Github, Auth
 import requests
 import os
+import shutil
 from typing import Dict, List, Optional, Any
 from config import CONFIG
+
+
+def _get_int_setting(name: str, default: int) -> int:
+    try:
+        from app.config import settings
+
+        value = getattr(settings, name, default)
+    except Exception:
+        value = os.getenv(name, default)
+
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _repo_url(platform: str, owner: str, repo: str) -> str:
+    platform = platform.lower()
+    if platform == "github":
+        return f"https://github.com/{owner}/{repo}.git"
+    if platform == "gitee":
+        return f"https://gitee.com/{owner}/{repo}.git"
+    raise ValueError("Unsupported platform. Use 'github' or 'gitee'.")
+
+
+def _repo_api_url(platform: str, owner: str, repo: str) -> str:
+    platform = platform.lower()
+    if platform == "github":
+        return f"https://api.github.com/repos/{owner}/{repo}"
+    if platform == "gitee":
+        return f"https://gitee.com/api/v5/repos/{owner}/{repo}"
+    raise ValueError("Unsupported platform. Use 'github' or 'gitee'.")
+
+
+def _get_remote_repo_size_kb(
+    platform: str, owner: str, repo: str, timeout_seconds: int
+) -> Optional[int]:
+    token = CONFIG.get_token(platform)
+    headers = {}
+    if token:
+        scheme = "Bearer" if platform.lower() == "github" else "token"
+        headers["Authorization"] = f"{scheme} {token}"
+
+    response = requests.get(
+        _repo_api_url(platform, owner, repo),
+        headers=headers,
+        timeout=max(1, min(timeout_seconds, 30)),
+    )
+    response.raise_for_status()
+    size = response.json().get("size")
+    if size is None:
+        return None
+    return int(size)
+
+
+def _enforce_repo_size_limit(
+    platform: str,
+    owner: str,
+    repo: str,
+    *,
+    max_size_mb: int,
+    timeout_seconds: int,
+) -> None:
+    if max_size_mb <= 0:
+        return
+
+    try:
+        size_kb = _get_remote_repo_size_kb(platform, owner, repo, timeout_seconds)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Failed to check repository size before clone: {exc}"
+        ) from exc
+
+    if size_kb is None:
+        raise RuntimeError("Repository size is unavailable; refusing to clone.")
+
+    max_size_kb = max_size_mb * 1024
+    if size_kb > max_size_kb:
+        raise ValueError(
+            f"Repository {platform}:{owner}/{repo} is {size_kb / 1024:.1f} MB, "
+            f"exceeding the configured limit of {max_size_mb} MB."
+        )
+
+
+def _git_network_options(
+    low_speed_limit_bps: int, low_speed_time_seconds: int
+) -> List[str]:
+    if low_speed_limit_bps <= 0 or low_speed_time_seconds <= 0:
+        return []
+    return [
+        "-c",
+        f"http.lowSpeedLimit={low_speed_limit_bps}",
+        "-c",
+        f"http.lowSpeedTime={low_speed_time_seconds}",
+    ]
 
 
 def clone_repo(
@@ -10,6 +106,12 @@ def clone_repo(
     owner: str,
     repo: str,
     dest: str,
+    *,
+    depth: Optional[int] = None,
+    timeout_seconds: Optional[int] = None,
+    max_size_mb: Optional[int] = None,
+    low_speed_limit_bps: Optional[int] = None,
+    low_speed_time_seconds: Optional[int] = None,
 ) -> bool:
     """clone a repository from GitHub or Gitee to a local destination.
 
@@ -21,22 +123,62 @@ def clone_repo(
     Returns:
         bool: True if the repository was cloned, False if it already exists.
     """
-    import subprocess
-
     platform = platform.lower()
-    if platform == "github":
-        url = f"https://github.com/{owner}/{repo}.git"
-    elif platform == "gitee":
-        url = f"https://gitee.com/{owner}/{repo}.git"
-    else:
-        raise ValueError("Unsupported platform. Use 'github' or 'gitee'.")
+    url = _repo_url(platform, owner, repo)
 
     # Check if the repo has already been cloned
     if os.path.exists(dest):
         return False
 
+    depth = _get_int_setting("REPO_CLONE_DEPTH", 1) if depth is None else int(depth)
+    timeout_seconds = (
+        _get_int_setting("REPO_CLONE_TIMEOUT_SECONDS", 300)
+        if timeout_seconds is None
+        else int(timeout_seconds)
+    )
+    max_size_mb = (
+        _get_int_setting("REPO_CLONE_MAX_SIZE_MB", 200)
+        if max_size_mb is None
+        else int(max_size_mb)
+    )
+    low_speed_limit_bps = (
+        _get_int_setting("REPO_CLONE_LOW_SPEED_LIMIT_BPS", 1024)
+        if low_speed_limit_bps is None
+        else int(low_speed_limit_bps)
+    )
+    low_speed_time_seconds = (
+        _get_int_setting("REPO_CLONE_LOW_SPEED_TIME_SECONDS", 30)
+        if low_speed_time_seconds is None
+        else int(low_speed_time_seconds)
+    )
+
+    _enforce_repo_size_limit(
+        platform,
+        owner,
+        repo,
+        max_size_mb=max_size_mb,
+        timeout_seconds=timeout_seconds,
+    )
+
     # Clone the repository
-    subprocess.run(["git", "clone", url, dest], check=True)
+    import subprocess
+
+    os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
+    command = [
+        "git",
+        *_git_network_options(low_speed_limit_bps, low_speed_time_seconds),
+        "clone",
+    ]
+    if depth > 0:
+        command.extend(["--depth", str(depth), "--single-branch"])
+    command.extend([url, dest])
+
+    try:
+        subprocess.run(command, check=True, timeout=timeout_seconds)
+    except Exception:
+        if os.path.exists(dest):
+            shutil.rmtree(dest, ignore_errors=True)
+        raise
     return True
 
 
@@ -45,6 +187,10 @@ def pull_repo(
     owner: str,
     repo: str,
     dest: str,
+    *,
+    timeout_seconds: Optional[int] = None,
+    low_speed_limit_bps: Optional[int] = None,
+    low_speed_time_seconds: Optional[int] = None,
 ) -> bool:
     """Pull the latest changes from a repository on GitHub or Gitee.
 
@@ -55,7 +201,6 @@ def pull_repo(
     Returns:
         bool: True if the pull was successful, False otherwise.
     """
-    import subprocess
     import os
 
     platform = platform.lower()
@@ -68,8 +213,33 @@ def pull_repo(
             f"The repository {owner}/{repo} does not exist locally."
         )
 
+    timeout_seconds = (
+        _get_int_setting("REPO_PULL_TIMEOUT_SECONDS", 180)
+        if timeout_seconds is None
+        else int(timeout_seconds)
+    )
+    low_speed_limit_bps = (
+        _get_int_setting("REPO_CLONE_LOW_SPEED_LIMIT_BPS", 1024)
+        if low_speed_limit_bps is None
+        else int(low_speed_limit_bps)
+    )
+    low_speed_time_seconds = (
+        _get_int_setting("REPO_CLONE_LOW_SPEED_TIME_SECONDS", 30)
+        if low_speed_time_seconds is None
+        else int(low_speed_time_seconds)
+    )
+
     # Pull the latest changes
-    subprocess.run(["git", "-C", dest, "pull"], check=True)
+    import subprocess
+
+    command = [
+        "git",
+        *_git_network_options(low_speed_limit_bps, low_speed_time_seconds),
+        "-C",
+        dest,
+        "pull",
+    ]
+    subprocess.run(command, check=True, timeout=timeout_seconds)
     return True
 
 

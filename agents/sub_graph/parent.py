@@ -33,6 +33,7 @@ class ParentGraphState(TypedDict):
     log: bool
     repo_root_path: str | None
     wiki_root_path: str | None
+    repo_dirname: str | None
     # repo_info_sub_graph inputs
     basic_info_for_repo: dict | None
     # repo_info_sub_graph outputs
@@ -64,6 +65,7 @@ class ParentGraphBuilder:
         max_workers: int,
         repo_root_path: str,
         wiki_root_path: str,
+        repo_dirname: str,
         repo_path: str,
         wiki_path: str,
         overview_doc_path: str,
@@ -108,6 +110,7 @@ class ParentGraphBuilder:
         repo_structure: dict | None,
         repo_root_path: str,
         wiki_root_path: str,
+        repo_dirname: str,
         repo_path: str,
         wiki_path: str,
         overview_doc_path: str,
@@ -130,6 +133,7 @@ class ParentGraphBuilder:
             "log": log,
             "repo_root_path": repo_root_path,
             "wiki_root_path": wiki_root_path,
+            "repo_dirname": repo_dirname,
             "repo_path": repo_path,
             "wiki_path": wiki_path,
             "repo_info": repo_info,
@@ -175,7 +179,7 @@ class ParentGraphBuilder:
         log = state.get("log", False)
         repo_root_path = state.get("repo_root_path", "./.repos")
         wiki_root_path = state.get("wiki_root_path", "./.wikis")
-        repo_dirname = f"{owner}_{repo}"
+        repo_dirname = state.get("repo_dirname") or f"{owner}_{repo}"
         repo_path = os.path.join(repo_root_path, repo_dirname)
         wiki_path = os.path.join(wiki_root_path, repo_dirname)
         overview_doc_path = os.path.join(wiki_path, "overview_documentation.md")
@@ -194,6 +198,7 @@ class ParentGraphBuilder:
             max_workers,
             repo_root_path,
             wiki_root_path,
+            repo_dirname,
             repo_path,
             wiki_path,
             overview_doc_path,
@@ -224,6 +229,7 @@ class ParentGraphBuilder:
             repo_structure=repo_structure,
             repo_root_path=repo_root_path,
             wiki_root_path=wiki_root_path,
+            repo_dirname=repo_dirname,
             repo_path=repo_path,
             wiki_path=wiki_path,
             overview_doc_path=overview_doc_path,
@@ -310,7 +316,7 @@ class ParentGraphBuilder:
         platform = basic_info_for_repo.get("platform", "github")
         repo_root_path = basic_info_for_repo.get("repo_root_path", "./.repos")
         wiki_root_path = basic_info_for_repo.get("wiki_root_path", "./.wikis")
-        repo_dirname = f"{owner}_{repo}"
+        repo_dirname = basic_info_for_repo.get("repo_dirname", f"{owner}_{repo}")
         repo_path = basic_info_for_repo.get(
             "repo_path", os.path.join(repo_root_path, repo_dirname)
         )

@@ -26,6 +26,7 @@ class MacroDocAgent(BaseAgent):
         repo_name: str,
         llm=None,
         max_workers: int = 5,
+        repo_identifier: str = None,
         wiki_base_path: str = None,
     ):
         """Initialize the MacroDocAgent.
@@ -43,7 +44,7 @@ class MacroDocAgent(BaseAgent):
         self.max_workers = max_workers
 
         # Derive paths from owner and repo_name
-        self.repo_identifier = f"{owner}_{repo_name}"
+        self.repo_identifier = repo_identifier or f"{owner}_{repo_name}"
         if wiki_base_path:
             self.wiki_base_path = Path(wiki_base_path)
         else:

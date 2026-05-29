@@ -34,7 +34,12 @@ class IncrementalUpdateAgent:
         owner: str,
         repo_name: str,
         llm=None,
+        platform: str = None,
+        repo_identifier: str = None,
+        repo_path: str = None,
         wiki_path: str = None,
+        baseline_sha_override: Optional[str] = None,
+        head_sha_override: Optional[str] = None,
     ):
         """Initialize the incremental update agent.
 
@@ -45,11 +50,18 @@ class IncrementalUpdateAgent:
         """
         self.owner = owner
         self.repo_name = repo_name
+        self.platform = platform or CONFIG.GIT_PLATFORM or "github"
         self.llm = llm or CONFIG.get_llm()
+        self.baseline_sha_override = baseline_sha_override
+        self.head_sha_override = head_sha_override
 
         # Derive paths from owner and repo_name
-        self.repo_identifier = f"{owner}_{repo_name}"
-        self.repo_path = Path(f".repos/{self.repo_identifier}").absolute()
+        self.repo_identifier = repo_identifier or f"{owner}_{repo_name}"
+        self.repo_path = (
+            Path(repo_path).absolute()
+            if repo_path
+            else Path(f".repos/{self.repo_identifier}").absolute()
+        )
         if wiki_path:
             self.wiki_path = Path(wiki_path).absolute()
         else:
@@ -63,12 +75,15 @@ class IncrementalUpdateAgent:
             owner=owner,
             repo_name=repo_name,
             llm=self.llm,
+            repo_identifier=self.repo_identifier,
+            repo_root=str(self.repo_path),
             wiki_base_path=str(self.wiki_path),
         )
         self.macro_doc_agent = MacroDocAgent(
             owner=owner,
             repo_name=repo_name,
             llm=self.llm,
+            repo_identifier=self.repo_identifier,
             wiki_base_path=str(self.wiki_path),
         )
 
@@ -102,19 +117,16 @@ class IncrementalUpdateAgent:
         if not baseline_info:
             return (False, {"reason": "no_baseline"})
 
-        # 3. Fetch latest remote commit
+        # 3. Resolve current local HEAD. GenerationTaskService may provide an
+        # explicit head SHA from the same diff snapshot used for readiness.
         try:
-            current_commits = get_commits(self.owner, self.repo_name, per_page=1)
-            if not current_commits:
-                return (False, {"reason": "cannot_fetch_commits"})
-
-            current_sha = current_commits[0]["sha"]
+            current_sha = self._get_current_head_sha()
         except Exception as e:
-            print(f"⚠️  Failed to fetch remote commits: {e}")
-            return (False, {"reason": "fetch_error", "error": str(e)})
+            print(f"⚠️  Failed to resolve local HEAD: {e}")
+            return (False, {"reason": "head_error", "error": str(e)})
 
         # 4. Compare baseline with current
-        if baseline_info["sha"] == current_sha:
+        if self._same_commit(baseline_info["sha"], current_sha):
             return (False, {"reason": "no_new_commits"})
 
         return (
@@ -123,7 +135,7 @@ class IncrementalUpdateAgent:
                 "old_sha": baseline_info["sha"],
                 "old_date": baseline_info.get("date"),
                 "new_sha": current_sha,
-                "new_date": current_commits[0].get("date"),
+                "new_date": None,
             },
         )
 
@@ -221,6 +233,7 @@ class IncrementalUpdateAgent:
 
             # Step 4.5: Regenerate module structure for future runs
             print(f"\n🔄 Step 4.5: Regenerating module structure...")
+            self._refresh_selected_files_for_changes(changed_files_info)
             self._regenerate_module_structure()
         else:
             # Zero-code repository: skip module updates
@@ -264,6 +277,27 @@ class IncrementalUpdateAgent:
         Returns:
             Optional[Dict[str, Any]]: Baseline commit metadata or ``None`` if unavailable.
         """
+        cached_baseline = self._load_cached_baseline()
+        if self.baseline_sha_override:
+            baseline = {
+                "sha": self.baseline_sha_override,
+                "date": None,
+                "author": None,
+            }
+            if cached_baseline and self._same_commit(
+                cached_baseline["sha"], self.baseline_sha_override
+            ):
+                baseline.update(
+                    {
+                        "date": cached_baseline.get("date"),
+                        "author": cached_baseline.get("author"),
+                    }
+                )
+            return baseline
+        return cached_baseline
+
+    def _load_cached_baseline(self) -> Optional[Dict[str, Any]]:
+        """Load cached baseline commit information from ``repo_info.json``."""
         repo_info_path = self.cache_path / "repo_info.json"
         if not repo_info_path.exists():
             return None
@@ -285,6 +319,19 @@ class IncrementalUpdateAgent:
         except Exception as e:
             print(f"⚠️  Failed to load baseline: {e}")
             return None
+
+    def _get_current_head_sha(self) -> str:
+        if self.head_sha_override:
+            return self.head_sha_override
+        return git_get_current_head_sha(str(self.repo_path))
+
+    @staticmethod
+    def _same_commit(left: Optional[str], right: Optional[str]) -> bool:
+        if not left or not right:
+            return False
+        left = left.strip()
+        right = right.strip()
+        return left == right or left.startswith(right) or right.startswith(left)
 
     def _git_pull_with_retry(self) -> Tuple[bool, str]:
         """Run ``git pull`` with automatic retry handling."""
@@ -318,33 +365,38 @@ class IncrementalUpdateAgent:
         # Determine if this is a zero-code repository
         is_zero_code_repo = len(selected_files) == 0
 
-        # Filter: only handle modified (M) and deleted (D) files, skip additions (A) for now
+        # Filter supported change types. Added and renamed files are handled
+        # when they can be mapped to the selected/module file set; unmapped
+        # files naturally fall back to the full module regeneration path.
         filtered_changes = []
         for change in all_changes:
             status = change["status"]
             filename = change["filename"]
+            old_filename = change.get("old_filename")
 
             if is_zero_code_repo:
                 # Zero-code repository: monitor changes to all markdown/documentation files
                 doc_extensions = {".md", ".rst", ".txt", ".adoc", ".asciidoc"}
                 if any(filename.lower().endswith(ext) for ext in doc_extensions):
-                    # Include added, modified, and deleted documentation files
-                    if status in ["M", "A", "D"]:
+                    if status in ["M", "A", "D", "R"]:
                         filtered_changes.append(change)
             else:
-                # Normal code repository: only process changes to selected files
-                if filename not in selected_files:
-                    continue
-
-                # Skip newly added files for this incremental path
-                if status == "A":
-                    continue
-
-                if status in ["M", "D"]:
+                if status in ["M", "A", "D", "R"]:
+                    # Existing files stay scoped to the selected set. Added
+                    # and renamed files are allowed through so module mapping
+                    # can either place them by path or force a safe full
+                    # module regeneration instead of silently skipping them.
+                    selected_change = (
+                        filename in selected_files or old_filename in selected_files
+                    )
+                    if not selected_change and status not in {"A", "R"}:
+                        continue
                     filtered_changes.append(change)
 
         # Compute detailed diff only for modified files
-        modified_files = [c["filename"] for c in filtered_changes if c["status"] == "M"]
+        modified_files = [
+            c["filename"] for c in filtered_changes if c["status"] in {"M", "A", "R"}
+        ]
         file_diffs = {}
         if modified_files:
             file_diffs = git_diff_multiple_files(
@@ -358,6 +410,7 @@ class IncrementalUpdateAgent:
             "modified": sum(1 for c in filtered_changes if c["status"] == "M"),
             "deleted": sum(1 for c in filtered_changes if c["status"] == "D"),
             "added": sum(1 for c in filtered_changes if c["status"] == "A"),
+            "renamed": sum(1 for c in filtered_changes if c["status"] == "R"),
         }
 
         return {
@@ -390,58 +443,133 @@ class IncrementalUpdateAgent:
             module_structure = json.load(f)
 
         modules = module_structure.get("modules", [])
-        changed_filenames = {c["filename"] for c in changed_files_info["changed_files"]}
+        module_file_sets = [set(module.get("files", [])) for module in modules]
         file_diffs = changed_files_info["file_diffs"]
-        change_status_map = {
-            c["filename"]: c.get("status", "M")
-            for c in changed_files_info["changed_files"]
-        }
+        dirty_by_index: Dict[int, Dict[str, Any]] = {}
+        unmapped_structural_changes = []
 
-        dirty_modules = []
-        clean_modules = []
+        def ensure_dirty_module(index: int) -> Dict[str, Any]:
+            if index not in dirty_by_index:
+                module = modules[index]
+                dirty_by_index[index] = {
+                    "module_name": module["name"],
+                    "module": module,
+                    "changed_files": set(),
+                    "changed_details": [],
+                    "total_changes": 0,
+                    "module_files": set(module.get("files", [])),
+                    "force_full_regeneration": False,
+                }
+            return dirty_by_index[index]
 
-        for module in modules:
-            module_files = set(module.get("files", []))
-            # Check intersection between module files and changed files
-            affected_files = module_files & changed_filenames
+        for change in changed_files_info["changed_files"]:
+            filename = change["filename"]
+            old_filename = change.get("old_filename")
+            status = change.get("status", "M")
 
-            if affected_files:
-                changed_details = []
-                total_changes = 0
-                for filepath in affected_files:
-                    diff_info = file_diffs.get(filepath, {})
-                    file_changes = diff_info.get("changes", 0)
-                    total_changes += file_changes
-                    changed_details.append(
-                        {
-                            "filename": filepath,
-                            "status": change_status_map.get(filepath, "M"),
-                            "changes": file_changes,
-                            "diff": diff_info.get("diff", ""),
-                        }
-                    )
+            module_indexes = [
+                index
+                for index, module_files in enumerate(module_file_sets)
+                if filename in module_files or old_filename in module_files
+            ]
+            if not module_indexes and status in {"A", "R"}:
+                module_indexes = self._map_modules_by_directory(filename, modules)
 
-                # Decide priority based on whether module is core and total change size
-                is_core = module.get("is_core", False)
-                if is_core or total_changes > 500:
-                    priority = "high"
-                elif total_changes >= 100:
-                    priority = "medium"
-                else:
-                    priority = "low"
+            if not module_indexes:
+                if status in {"A", "R"}:
+                    unmapped_structural_changes.append(change)
+                continue
 
-                dirty_modules.append(
+            for index in module_indexes:
+                mod_info = ensure_dirty_module(index)
+                module_files = mod_info["module_files"]
+                if status == "D":
+                    module_files.discard(filename)
+                    mod_info["force_full_regeneration"] = True
+                elif status == "R":
+                    if old_filename:
+                        module_files.discard(old_filename)
+                    module_files.add(filename)
+                    mod_info["force_full_regeneration"] = True
+                elif status == "A":
+                    module_files.add(filename)
+                    mod_info["force_full_regeneration"] = True
+
+                diff_info = file_diffs.get(filename, {})
+                file_changes = diff_info.get("changes", 0)
+                mod_info["changed_files"].add(filename)
+                mod_info["total_changes"] += file_changes
+                mod_info["changed_details"].append(
                     {
-                        "module_name": module["name"],
-                        "module": module,
-                        "changed_files": list(affected_files),
-                        "changed_details": changed_details,
-                        "total_changes": total_changes,
-                        "priority": priority,
+                        "filename": filename,
+                        "old_filename": old_filename,
+                        "status": status,
+                        "changes": file_changes,
+                        "diff": diff_info.get("diff", ""),
                     }
                 )
+
+        dirty_modules = []
+        for index, mod_info in dirty_by_index.items():
+            module = modules[index]
+            total_changes = mod_info["total_changes"]
+            is_core = module.get("is_core", False)
+            if is_core or mod_info["force_full_regeneration"] or total_changes > 500:
+                priority = "high"
+            elif total_changes >= 100:
+                priority = "medium"
             else:
-                clean_modules.append(module["name"])
+                priority = "low"
+
+            mod_info["changed_files"] = sorted(mod_info["changed_files"])
+            mod_info["module_files"] = sorted(mod_info["module_files"])
+            mod_info["priority"] = priority
+            dirty_modules.append(mod_info)
+
+        if unmapped_structural_changes:
+            changed_details = []
+            module_files = []
+            total_changes = 0
+            for change in unmapped_structural_changes:
+                filename = change["filename"]
+                diff_info = file_diffs.get(filename, {})
+                file_changes = diff_info.get("changes", 0)
+                total_changes += file_changes
+                module_files.append(filename)
+                changed_details.append(
+                    {
+                        "filename": filename,
+                        "old_filename": change.get("old_filename"),
+                        "status": change.get("status", "M"),
+                        "changes": file_changes,
+                        "diff": diff_info.get("diff", ""),
+                    }
+                )
+
+            synthetic_module = {
+                "name": "Unmapped Changes",
+                "files": sorted(set(module_files)),
+                "priority": "high",
+                "estimated_size": "unknown",
+            }
+            dirty_modules.append(
+                {
+                    "module_name": synthetic_module["name"],
+                    "module": synthetic_module,
+                    "changed_files": synthetic_module["files"],
+                    "changed_details": changed_details,
+                    "total_changes": total_changes,
+                    "priority": "high",
+                    "module_files": synthetic_module["files"],
+                    "force_full_regeneration": True,
+                }
+            )
+
+        clean_modules = [
+            module["name"]
+            for index, module in enumerate(modules)
+            if index not in dirty_by_index
+        ]
 
         # Sort dirty modules by priority (high → low)
         priority_order = {"high": 0, "medium": 1, "low": 2}
@@ -450,8 +578,46 @@ class IncrementalUpdateAgent:
         return {
             "dirty_modules": dirty_modules,
             "clean_modules": clean_modules,
-            "total_modules": len(modules),
+            "total_modules": len(modules) + (1 if unmapped_structural_changes else 0),
         }
+
+    def _map_modules_by_directory(
+        self, filename: str, modules: List[Dict[str, Any]]
+    ) -> List[int]:
+        """Map a new path to existing modules by strongest directory overlap."""
+        best_score = 0
+        best_indexes: List[int] = []
+        for index, module in enumerate(modules):
+            module_score = 0
+            for module_file in module.get("files", []):
+                module_score = max(
+                    module_score,
+                    self._directory_overlap_score(filename, module_file),
+                )
+            if module_score > best_score:
+                best_score = module_score
+                best_indexes = [index]
+            elif module_score == best_score and module_score > 0:
+                best_indexes.append(index)
+        return best_indexes if best_score > 0 else []
+
+    @staticmethod
+    def _directory_overlap_score(left: str, right: str) -> int:
+        left_parts = IncrementalUpdateAgent._path_directory_parts(left)
+        right_parts = IncrementalUpdateAgent._path_directory_parts(right)
+        score = 0
+        for left_part, right_part in zip(left_parts, right_parts):
+            if left_part != right_part:
+                break
+            score += 1
+        return score
+
+    @staticmethod
+    def _path_directory_parts(path: str) -> List[str]:
+        normalized = path.replace("\\", "/").strip("/")
+        if not normalized or "/" not in normalized:
+            return []
+        return [part for part in normalized.rsplit("/", 1)[0].split("/") if part]
 
     def _update_module_docs(
         self, dirty_modules: List[Dict[str, Any]], max_workers: int
@@ -472,7 +638,7 @@ class IncrementalUpdateAgent:
         # Refresh analysis cache for each dirty module before updating docs
         print(f"   Pre-refreshing {total} module analyses...")
         for mod_info in dirty_modules:
-            module = mod_info["module"]
+            module = self._module_with_effective_files(mod_info)
             module_name = mod_info["module_name"]
             self.module_doc_agent.refresh_module_analysis(
                 module_name, module.get("files", []), force=True
@@ -482,7 +648,7 @@ class IncrementalUpdateAgent:
         print(f"   Updating {total} modules with max_workers={max_workers}...")
 
         def process_module(mod_info: Dict[str, Any]) -> Dict[str, Any]:
-            module = mod_info["module"]
+            module = self._module_with_effective_files(mod_info)
             module_name = mod_info["module_name"]
             changed_details = mod_info.get("changed_details", [])
 
@@ -491,6 +657,7 @@ class IncrementalUpdateAgent:
             prefer_incremental = (
                 doc_exists
                 and changed_details
+                and not mod_info.get("force_full_regeneration")
                 and mod_info.get("total_changes", 0)
                 <= self.incremental_change_threshold
             )
@@ -543,6 +710,13 @@ class IncrementalUpdateAgent:
                     )
 
         return results
+
+    @staticmethod
+    def _module_with_effective_files(mod_info: Dict[str, Any]) -> Dict[str, Any]:
+        module = dict(mod_info["module"])
+        if "module_files" in mod_info:
+            module["files"] = list(mod_info["module_files"])
+        return module
 
     def _update_macro_docs(
         self,
@@ -613,7 +787,8 @@ class IncrementalUpdateAgent:
         stats = changed_files_info.get("stats", {})
         lines.append(
             f"- Changed files (selected set): {stats.get('filtered', 0)} "
-            f"(modified: {stats.get('modified', 0)}, deleted: {stats.get('deleted', 0)})"
+            f"(added: {stats.get('added', 0)}, modified: {stats.get('modified', 0)}, "
+            f"deleted: {stats.get('deleted', 0)}, renamed: {stats.get('renamed', 0)})"
         )
 
         dirty_modules = affected_modules.get("dirty_modules", [])
@@ -721,7 +896,9 @@ class IncrementalUpdateAgent:
         """Refresh baseline commits in ``repo_info.json`` by refetching latest history."""
         try:
             # Re-fetch the latest commits
-            commits = get_commits(self.owner, self.repo_name, per_page=10)
+            commits = get_commits(
+                self.owner, self.repo_name, per_page=10, platform=self.platform
+            )
 
             # Load existing repo_info.json
             repo_info_path = self.cache_path / "repo_info.json"
@@ -739,6 +916,40 @@ class IncrementalUpdateAgent:
                 print(f"✅ Baseline updated in repo_info.json")
         except Exception as e:
             print(f"⚠️  Failed to update baseline: {e}")
+
+    def _refresh_selected_files_for_changes(self, changed_files_info: Dict[str, Any]):
+        """Keep ``selected_files.json`` aligned with structural file changes."""
+        selected_files_path = self.cache_path / "selected_files.json"
+        if not selected_files_path.exists():
+            return
+
+        try:
+            with open(selected_files_path, "r", encoding="utf-8") as f:
+                selected_data = json.load(f)
+
+            selected_files = list(selected_data.get("files", []))
+            if not selected_files:
+                return
+
+            selected_set = set(selected_files)
+            for change in changed_files_info.get("changed_files", []):
+                status = change.get("status")
+                filename = change.get("filename")
+                old_filename = change.get("old_filename")
+                if status == "D" and filename:
+                    selected_set.discard(filename)
+                elif status == "R" and filename:
+                    if old_filename:
+                        selected_set.discard(old_filename)
+                    selected_set.add(filename)
+                elif status == "A" and filename:
+                    selected_set.add(filename)
+
+            selected_data["files"] = sorted(selected_set)
+            with open(selected_files_path, "w", encoding="utf-8") as f:
+                json.dump(selected_data, f, indent=2, ensure_ascii=False)
+        except Exception as e:
+            print(f"⚠️  Failed to refresh selected files: {e}")
 
     def _regenerate_module_structure(self):
         """Regenerate ``module_structure.json`` using ``ModuleClusterer``.

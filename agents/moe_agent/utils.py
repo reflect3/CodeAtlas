@@ -584,7 +584,7 @@ def git_diff_name_status(repo_path: str, baseline_sha: str) -> List[Dict[str, st
     """
     try:
         result = subprocess.run(
-            ["git", "diff", "--name-status", baseline_sha, "HEAD"],
+            ["git", "diff", "--name-status", "-M", baseline_sha, "HEAD"],
             cwd=repo_path,
             capture_output=True,
             text=True,
@@ -594,13 +594,21 @@ def git_diff_name_status(repo_path: str, baseline_sha: str) -> List[Dict[str, st
         changes = []
         for line in result.stdout.strip().split("\n"):
             if line:
-                parts = line.split("\t", 1)
-                if len(parts) == 2:
-                    status, filename = parts
+                parts = line.split("\t")
+                if len(parts) >= 3 and parts[0].startswith("R"):
                     changes.append(
                         {
-                            "status": status,  # M=Modified, A=Added, D=Deleted
-                            "filename": filename,
+                            "status": "R",
+                            "filename": parts[2],
+                            "old_filename": parts[1],
+                            "similarity": parts[0][1:] or None,
+                        }
+                    )
+                elif len(parts) >= 2:
+                    changes.append(
+                        {
+                            "status": parts[0],  # M=Modified, A=Added, D=Deleted
+                            "filename": parts[1],
                         }
                     )
 

@@ -27,6 +27,8 @@
           :progress-logs="progressLogs"
           :progress="currentProgress"
           :hasLoadedAnyFile="hasLoadedAnyFile"
+          :progress-is-mini="progressIsMini"
+          @progress-activate="handleProgressActivate"
         />
       </div>
 
@@ -41,8 +43,10 @@
               :repo="repoName"
               :platform="repoPlatform"
               :mode="chatMode"
+              :doc-mode="generationMode"
               @new-repo="handleNewRepo"
               @streaming="(v) => (isChatStreaming = v)"
+              @open-reference="handleOpenReference"
             />
           </keep-alive>
         </div>
@@ -109,10 +113,18 @@ import DocContent from '../components/DocContent.vue'
 import AskBox from '../components/AskBox.vue'
 import LargeChat from '../components/LargeChat.vue'
 import {
+  createGenerationTask,
   generateDocStream,
+  getGenerationTask,
+  getPartialWiki,
   getWikiFiles,
   resolveBackendStaticUrl,
+  streamGenerationTaskEvents,
   type BaseResponse,
+  type GenerationTaskEvent,
+  type RagMode,
+  type RagSource,
+  type TaskDetail,
 } from '../utils/request'
 import MarkdownIt from 'markdown-it'
 import anchor from 'markdown-it-anchor'
@@ -143,6 +155,7 @@ interface TocSection {
   title: string
   owner: string
   repo: string
+  platform: string
   items?: FileItem[]
 }
 
@@ -152,6 +165,7 @@ interface StreamData {
   progress?: number
   wiki_url?: string
   error?: string
+  task_id?: string
   [key: string]: unknown
 }
 
@@ -165,7 +179,7 @@ const docContent = ref('<p>Select a repository to view documentation.</p>')
 const tocSections = ref<TocSection[]>([])
 const query = ref('')
 const largeChatRef = ref<InstanceType<typeof LargeChat> | null>(null)
-const chatMode = ref<'fast' | 'smart'>('fast')
+const chatMode = ref<RagMode>('fast')
 const selected = ref<{ section: number | null; item: number | null }>({ section: null, item: null })
 const selectedUrl = ref<string | null>(null)
 const isStreaming = ref(false)
@@ -178,6 +192,24 @@ const themeContext = inject<{ isDarkMode: Ref<boolean> } | null>('theme', null)
 // Progressive loading state
 const pollInterval = ref<ReturnType<typeof setInterval> | null>(null)
 const hasLoadedAnyFile = ref(false)
+const progressExpanded = ref(false)
+const activeGenerationTaskId = ref<string | null>(null)
+const activeGenerationTask = ref<TaskDetail | null>(null)
+const useLegacyGenerationStream = import.meta.env.VITE_GENERATION_USE_LEGACY_STREAM === 'true'
+
+type GenerationTaskStatus = TaskDetail['runtime_snapshot']['status']
+
+const isTerminalTaskStatus = (status?: GenerationTaskStatus | null) =>
+  status === 'succeeded' || status === 'failed' || status === 'canceled'
+
+const stopGenerationPolling = () => {
+  if (pollInterval.value) {
+    clearInterval(pollInterval.value)
+    pollInterval.value = null
+  }
+}
+
+const progressIsMini = computed(() => hasLoadedAnyFile.value && !progressExpanded.value)
 
 const updateHighlightStyle = () => {
   const styleId = 'highlight-theme-style'
@@ -349,7 +381,7 @@ const extractTitleFromMarkdown = (content: string) => {
 
 // Markdown renderer + TOC extractor (markdown-it + markdown-it-anchor)
 const md = new MarkdownIt({
-  html: true,
+  html: false,
   linkify: true,
   typographer: true,
   highlight: (str, lang) => {
@@ -434,6 +466,11 @@ const renderMarkdown = (markdown: string) => {
   return { html, headings }
 }
 
+const withPartialNotice = (html: string, url?: string) => {
+  if (!url || !url.includes('/partial-wiki/files/')) return html
+  return `<blockquote>未发布部分产物</blockquote>${html}`
+}
+
 const getMermaidThemeVariables = () => {
   // Return empty object to use default colorful theme
   return {}
@@ -443,7 +480,7 @@ const ensureMermaid = () => {
   if (typeof window === 'undefined') return false
   mermaid.initialize({
     startOnLoad: false,
-    securityLevel: 'loose',
+    securityLevel: 'strict',
     theme: 'default',
     // themeVariables: getMermaidThemeVariables(),
   })
@@ -570,8 +607,8 @@ const scrollToHeading = async (id: string) => {
   }
 }
 
-const findSectionIndexById = (id: string) =>
-  tocSections.value.findIndex((section) => section.id === id)
+const findSectionIndexById = (id: string, platform = repoPlatform.value) =>
+  tocSections.value.findIndex((section) => section.id === id && section.platform === platform)
 
 const createSectionFromId = (id: string): TocSection | null => {
   const separator = id.indexOf('_')
@@ -584,19 +621,18 @@ const createSectionFromId = (id: string): TocSection | null => {
     title: `${owner}/${repo}`,
     owner,
     repo,
+    platform: repoPlatform.value,
     items: [],
   }
 }
 
-async function loadDocumentation(section: TocSection, needUpdate = false) {
+async function loadDocumentationLegacy(section: TocSection, needUpdate = false) {
   if (!section) return
 
   // Clear old polling
-  if (pollInterval.value) {
-    clearInterval(pollInterval.value)
-    pollInterval.value = null
-  }
+  stopGenerationPolling()
   hasLoadedAnyFile.value = false
+  progressExpanded.value = false
 
   if (streamController.value) {
     streamController.value.abort()
@@ -605,6 +641,7 @@ async function loadDocumentation(section: TocSection, needUpdate = false) {
 
   const controller = new AbortController()
   streamController.value = controller
+  activeGenerationTaskId.value = null
   isStreaming.value = true
   currentProgress.value = 5
   progressLogs.value = ['Connecting to documentation stream...']
@@ -612,7 +649,7 @@ async function loadDocumentation(section: TocSection, needUpdate = false) {
 
   // Start polling for newly generated files
   pollInterval.value = setInterval(async () => {
-    await pollWikiFiles(section)
+    await pollGeneratedFiles(section)
   }, 30000)
 
   let loadedFromStream = false
@@ -624,7 +661,7 @@ async function loadDocumentation(section: TocSection, needUpdate = false) {
         request: {
           owner: section.owner,
           repo: section.repo,
-          platform: repoPlatform.value,
+          platform: section.platform,
           need_update: needUpdate,
         },
       },
@@ -643,6 +680,11 @@ async function loadDocumentation(section: TocSection, needUpdate = false) {
 
         const data = event.data as StreamData
 
+        if (typeof data?.task_id === 'string' && data.task_id) {
+          activeGenerationTaskId.value = data.task_id
+          await pollGeneratedFiles(section)
+        }
+
         if (data?.stage) {
           const message = data.message || event.message || `Processing ${data.stage}`
           progressLogs.value.push(message)
@@ -656,10 +698,8 @@ async function loadDocumentation(section: TocSection, needUpdate = false) {
         if ((data as Record<string, unknown>)?.generation_complete === true) {
           currentProgress.value = 100
           progressLogs.value.push('✅ Documentation generation complete')
-          if (pollInterval.value) {
-            clearInterval(pollInterval.value)
-            pollInterval.value = null
-          }
+          activeGenerationTaskId.value = null
+          stopGenerationPolling()
           await pollWikiFiles(section)
         }
 
@@ -686,7 +726,7 @@ async function loadDocumentation(section: TocSection, needUpdate = false) {
                   const isMd = typeof url === 'string' && /\.md$/i.test(url)
                   if (isMd || content.trim().startsWith('#') || content.includes('\n# ')) {
                     const { html, headings } = renderMarkdown(content)
-                    docContent.value = html
+                    docContent.value = withPartialNotice(html, url)
                     fileHeadings = headings.map((h) => ({
                       level: h.level,
                       title: h.title,
@@ -695,7 +735,7 @@ async function loadDocumentation(section: TocSection, needUpdate = false) {
                     const title = extractTitleFromMarkdown(content)
                     section.title = title || section.repo
                   } else {
-                    docContent.value = `<pre>${escapeHtml(content)}</pre>`
+                    docContent.value = withPartialNotice(`<pre>${escapeHtml(content)}</pre>`, url)
                     const title = extractTitleFromMarkdown(content)
                     if (title) {
                       section.title = title
@@ -711,7 +751,7 @@ async function loadDocumentation(section: TocSection, needUpdate = false) {
               }
             }
             // Populate TOC with the single file (only markdown, with optional headings)
-            const index = findSectionIndexById(section.id)
+            const index = findSectionIndexById(section.id, section.platform)
             if (index >= 0 && tocSections.value[index]) {
               tocSections.value[index].items = buildTocItems(files as unknown[], {
                 resolvedUrlWithHeadings: resolvedUrl
@@ -737,7 +777,7 @@ async function loadDocumentation(section: TocSection, needUpdate = false) {
               docContent.value = listHtml
             }
             // Update TOC with markdown files only (always update sidebar)
-            const index = findSectionIndexById(section.id)
+            const index = findSectionIndexById(section.id, section.platform)
             if (index >= 0 && tocSections.value[index]) {
               tocSections.value[index].items = buildTocItems(files as unknown[])
             }
@@ -797,12 +837,12 @@ async function loadDocumentation(section: TocSection, needUpdate = false) {
               if (url) resolvedUrl = resolveBackendStaticUrl(url)
               if (isMd || content.trim().startsWith('#') || content.includes('\n# ')) {
                 const { html, headings } = renderMarkdown(content)
-                docContent.value = html
+                docContent.value = withPartialNotice(html, url)
                 fileHeadings = headings.map((h) => ({ level: h.level, title: h.title, id: h.id }))
                 const title = extractTitleFromMarkdown(content)
                 section.title = title || section.repo
               } else {
-                docContent.value = `<pre>${escapeHtml(content)}</pre>`
+                docContent.value = withPartialNotice(`<pre>${escapeHtml(content)}</pre>`, url)
                 const title = extractTitleFromMarkdown(content)
                 if (title) section.title = title
                 else section.title = section.repo
@@ -875,10 +915,241 @@ async function loadDocumentation(section: TocSection, needUpdate = false) {
   } finally {
     if (!controller.signal.aborted) {
       isStreaming.value = false
+      activeGenerationTaskId.value = null
     }
     if (streamController.value === controller) {
       streamController.value = null
     }
+  }
+}
+
+const taskMatchesSection = (task: TaskDetail, section: TocSection) => {
+  const req = task.request_snapshot.normalized_request
+  return (
+    req.owner === section.owner &&
+    req.repo === section.repo &&
+    req.doc_mode === generationMode.value &&
+    req.platform === section.platform
+  )
+}
+
+const replaceTaskQuery = (taskId?: string) => {
+  const query = { ...route.query }
+  if (taskId) {
+    query.task_id = taskId
+  } else {
+    delete query.task_id
+  }
+  void router.replace({ name: 'RepoDetail', params: route.params, query })
+}
+
+const appendProgressLog = (message?: string | null) => {
+  const text = String(message || '').trim()
+  if (!text) return
+  const last = progressLogs.value[progressLogs.value.length - 1]
+  if (last !== text) progressLogs.value = [...progressLogs.value, text].slice(-120)
+}
+
+const applyTaskDetail = (detail: TaskDetail) => {
+  activeGenerationTask.value = detail
+  activeGenerationTaskId.value = detail.task_id
+  currentProgress.value = detail.runtime_snapshot.progress
+  if (isTerminalTaskStatus(detail.runtime_snapshot.status)) {
+    stopGenerationPolling()
+  }
+  for (const log of detail.recent_logs || []) {
+    appendProgressLog(log)
+  }
+  appendProgressLog(detail.runtime_snapshot.error?.message || detail.runtime_snapshot.message)
+}
+
+const fetchAndApplyTask = async (taskId: string) => {
+  const response = await getGenerationTask(taskId)
+  if (response.code !== 200) {
+    throw new Error(response.message || 'Failed to load generation task.')
+  }
+  applyTaskDetail(response.data)
+  return response.data
+}
+
+const finishTaskFlow = async (section: TocSection, detail: TaskDetail) => {
+  const status = detail.runtime_snapshot.status
+  stopGenerationPolling()
+
+  if (status === 'succeeded') {
+    currentProgress.value = 100
+    appendProgressLog('Documentation generation complete')
+    activeGenerationTaskId.value = null
+    activeGenerationTask.value = null
+    await pollWikiFiles(section, true)
+    replaceTaskQuery()
+    isStreaming.value = false
+    return
+  }
+
+  if (status === 'failed' || status === 'canceled') {
+    appendProgressLog(detail.runtime_snapshot.error?.message || detail.runtime_snapshot.message)
+    isStreaming.value = false
+  }
+}
+
+const handleTaskEvent = async (
+  section: TocSection,
+  event: GenerationTaskEvent | { event: 'ping'; data: Record<string, unknown> }
+) => {
+  if (event.event === 'ping') return
+  const data = (event as GenerationTaskEvent).data || {}
+  const message = typeof data.message === 'string' ? data.message : undefined
+  appendProgressLog(message)
+
+  if (typeof data.progress === 'number') {
+    currentProgress.value = Math.max(currentProgress.value, data.progress)
+  }
+
+  if (
+    ['task_update', 'task_progress', 'task_error', 'task_done', 'task_snapshot'].includes(
+      event.event
+    )
+  ) {
+    try {
+      const detail = await fetchAndApplyTask(activeGenerationTaskId.value || '')
+      if (isTerminalTaskStatus(detail.runtime_snapshot.status)) {
+        await finishTaskFlow(section, detail)
+      }
+    } catch (err) {
+      console.debug('Failed to refresh generation task after event', err)
+    }
+  }
+
+  if (activeGenerationTask.value?.runtime_snapshot.status === 'running') {
+    await pollGeneratedFiles(section)
+  }
+}
+
+const resumeGenerationTask = async (section: TocSection, taskId: string) => {
+  activeGenerationTaskId.value = taskId
+  replaceTaskQuery(taskId)
+  const detail = await fetchAndApplyTask(taskId)
+  if (!taskMatchesSection(detail, section)) {
+    activeGenerationTaskId.value = null
+    activeGenerationTask.value = null
+    replaceTaskQuery()
+    return false
+  }
+
+  isStreaming.value =
+    detail.runtime_snapshot.status === 'queued' || detail.runtime_snapshot.status === 'running'
+  if (!isStreaming.value) {
+    await finishTaskFlow(section, detail)
+    return true
+  }
+
+  stopGenerationPolling()
+  pollInterval.value = setInterval(() => {
+    void pollGeneratedFiles(section)
+  }, 4000)
+
+  const controller = new AbortController()
+  streamController.value = controller
+  try {
+    await streamGenerationTaskEvents(taskId, (event) => void handleTaskEvent(section, event), {
+      afterSeq: detail.runtime_snapshot.seq,
+      signal: controller.signal,
+    })
+  } catch (err) {
+    if (!controller.signal.aborted) {
+      appendProgressLog('Event stream disconnected; polling task status.')
+      const pollDetail = await fetchAndApplyTask(taskId)
+      if (['queued', 'running'].includes(pollDetail.runtime_snapshot.status)) {
+        const fallback = setInterval(async () => {
+          try {
+            const next = await fetchAndApplyTask(taskId)
+            if (isTerminalTaskStatus(next.runtime_snapshot.status)) {
+              clearInterval(fallback)
+              await finishTaskFlow(section, next)
+            }
+          } catch (pollError) {
+            console.debug('Task polling fallback failed', pollError)
+          }
+        }, 2500)
+      } else {
+        await finishTaskFlow(section, pollDetail)
+      }
+    }
+  } finally {
+    if (streamController.value === controller) {
+      streamController.value = null
+    }
+    const finalDetail = activeGenerationTaskId.value
+      ? await fetchAndApplyTask(taskId).catch(() => null)
+      : null
+    if (finalDetail && isTerminalTaskStatus(finalDetail.runtime_snapshot.status)) {
+      await finishTaskFlow(section, finalDetail)
+    }
+  }
+
+  return true
+}
+
+async function loadDocumentation(section: TocSection, needUpdate = false) {
+  if (useLegacyGenerationStream) {
+    await loadDocumentationLegacy(section, needUpdate)
+    return
+  }
+  if (!section) return
+
+  stopGenerationPolling()
+  if (streamController.value) {
+    streamController.value.abort()
+    streamController.value = null
+  }
+
+  hasLoadedAnyFile.value = false
+  progressExpanded.value = false
+  selectedUrl.value = null
+  docContent.value = ''
+  isStreaming.value = true
+  currentProgress.value = 5
+  progressLogs.value = ['Creating generation task...']
+
+  try {
+    let taskId = ''
+    try {
+      const created = await createGenerationTask({
+        mode: generationMode.value,
+        request: {
+          owner: section.owner,
+          repo: section.repo,
+          platform: section.platform,
+          need_update: needUpdate,
+        },
+      })
+      taskId = created.data.existing_task_id || created.data.task_id
+      if (created.data.cache_hit) {
+        await pollWikiFiles(section, true)
+        replaceTaskQuery()
+        isStreaming.value = false
+        return
+      }
+    } catch (err) {
+      const conflictId = (
+        err as {
+          response?: {
+            data?: { data?: { error?: { details?: { existing_task_id?: unknown } } } }
+          }
+        }
+      ).response?.data?.data?.error?.details?.existing_task_id
+      if (!conflictId) throw err
+      taskId = String(conflictId)
+      appendProgressLog('Resuming active generation task.')
+    }
+
+    await resumeGenerationTask(section, taskId)
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Failed to create generation task.'
+    progressLogs.value.push(message)
+    isStreaming.value = false
+    console.error('Generation task failed:', error)
   }
 }
 
@@ -890,14 +1161,25 @@ async function initializeDocumentation(section: TocSection) {
     currentProgress.value = 10
     isStreaming.value = true
 
-    const response = await getWikiFiles(section.owner, section.repo, generationMode.value)
+    const queryTaskId = typeof route.query.task_id === 'string' ? route.query.task_id : ''
+    if (queryTaskId) {
+      const resumed = await resumeGenerationTask(section, queryTaskId)
+      if (resumed) return
+    }
+
+    const response = await getWikiFiles(
+      section.owner,
+      section.repo,
+      generationMode.value,
+      section.platform
+    )
     const files = response.data?.files || []
 
     if (response.code === 200 && files.length > 0) {
       // Documentation exists, load it directly
       currentProgress.value = 100
       progressLogs.value.push('✅ Documentation loaded')
-      const index = findSectionIndexById(section.id)
+      const index = findSectionIndexById(section.id, section.platform)
       if (index >= 0 && tocSections.value[index]) {
         tocSections.value[index].items = buildTocItems(files)
       }
@@ -937,12 +1219,17 @@ async function initializeDocumentation(section: TocSection) {
 }
 
 // Poll for newly generated files
-async function pollWikiFiles(section: TocSection) {
+async function pollWikiFiles(section: TocSection, forceSelect = false) {
   try {
-    const response = await getWikiFiles(section.owner, section.repo, generationMode.value)
+    const response = await getWikiFiles(
+      section.owner,
+      section.repo,
+      generationMode.value,
+      section.platform
+    )
     if (response.code === 200 && response.data.files.length > 0) {
       updateTocWithNewFiles(section, response.data.files)
-      if (!hasLoadedAnyFile.value) {
+      if (forceSelect || !hasLoadedAnyFile.value) {
         const firstFile = findFirstMarkdownFile(section.items)
         if (firstFile) {
           await selectItemByNode(firstFile)
@@ -953,6 +1240,35 @@ async function pollWikiFiles(section: TocSection) {
   } catch (error) {
     console.error('Poll wiki files error:', error)
   }
+}
+
+async function pollGeneratedFiles(section: TocSection) {
+  const taskId = activeGenerationTaskId.value
+  if (taskId && activeGenerationTask.value?.runtime_snapshot.status === 'running') {
+    try {
+      const response = await getPartialWiki(taskId)
+      if (response.code === 200 && response.data.files.length > 0) {
+        updateTocWithNewFiles(section, response.data.files)
+        if (!hasLoadedAnyFile.value) {
+          progressLogs.value.push(response.data.notice || '未发布部分产物可预览')
+          const firstFile = findFirstMarkdownFile(section.items)
+          if (firstFile) {
+            await selectItemByNode(firstFile)
+            hasLoadedAnyFile.value = true
+          }
+        }
+      }
+      if (response.code === 200 && isTerminalTaskStatus(response.data.status)) {
+        stopGenerationPolling()
+        const detail = await fetchAndApplyTask(taskId).catch(() => null)
+        if (detail) await finishTaskFlow(section, detail)
+        return
+      }
+    } catch (error) {
+      console.error('Poll partial wiki error:', error)
+    }
+  }
+  await pollWikiFiles(section)
 }
 
 // Collect all headings from the TOC tree recursively
@@ -989,7 +1305,7 @@ function restoreHeadingsToItems(items: FileItem[], headingsMap: Map<string, Head
 
 // Update TOC with new files while preserving existing headings
 function updateTocWithNewFiles(section: TocSection, newFiles: unknown[]) {
-  const index = findSectionIndexById(section.id)
+  const index = findSectionIndexById(section.id, section.platform)
   if (index >= 0 && tocSections.value[index]) {
     // Collect existing headings before rebuilding
     const existingHeadings = collectHeadingsMap(tocSections.value[index].items)
@@ -1014,6 +1330,15 @@ function findFirstMarkdownFile(items?: FileItem[]): FileItem | null {
   return null
 }
 
+const handleProgressActivate = async () => {
+  if (!isStreaming.value || !progressIsMini.value) return
+  progressExpanded.value = true
+  await nextTick()
+  if (docContentRef.value) {
+    docContentRef.value.scrollToTop()
+  }
+}
+
 const selectRepoById = (id: string, needUpdate = false) => {
   if (!id) return
   let index = findSectionIndexById(id)
@@ -1033,13 +1358,14 @@ const selectRepoById = (id: string, needUpdate = false) => {
   void initializeDocumentation(section)
 }
 
-let lastHandledRepoId: string | null = null
+let lastHandledRouteKey: string | null = null
 
 watch(
-  () => route.params.repoId,
-  (newRepoId) => {
+  () => [route.params.repoId, route.query.platform, route.query.mode],
+  ([newRepoId]) => {
     const id = typeof newRepoId === 'string' ? newRepoId : ''
-    if (id === lastHandledRepoId) {
+    const routeKey = `${repoPlatform.value}:${generationMode.value}:${id}`
+    if (routeKey === lastHandledRouteKey) {
       repoId.value = id
       return
     }
@@ -1053,11 +1379,11 @@ watch(
       progressLogs.value = []
       currentProgress.value = 0
       docContent.value = '<p>Select a repository to view documentation.</p>'
-      lastHandledRepoId = id
+      lastHandledRouteKey = routeKey
       return
     }
 
-    lastHandledRepoId = id
+    lastHandledRouteKey = routeKey
     selectRepoById(id)
   }
 )
@@ -1084,27 +1410,11 @@ onMounted(async () => {
   // Initialize chat mode from route query on first load
   chatMode.value = generationMode.value === 'moe' ? 'smart' : 'fast'
 
-  if (repoId.value && lastHandledRepoId !== repoId.value) {
-    lastHandledRepoId = repoId.value
+  const initialRouteKey = `${repoPlatform.value}:${generationMode.value}:${repoId.value}`
+  if (repoId.value && lastHandledRouteKey !== initialRouteKey) {
+    lastHandledRouteKey = initialRouteKey
     selectRepoById(repoId.value)
   }
-
-  // Ensure chat storage is cleared on full page unload (reload/close)
-  const beforeUnloadHandler = () => {
-    try {
-      const key =
-        owner.value && repoName.value ? `largechat:${owner.value}:${repoName.value}` : null
-      if (key) sessionStorage.removeItem(key)
-    } catch (e) {
-      console.warn('[RepoDetail] clear sessionStorage on unload failed', e)
-    }
-  }
-  window.addEventListener('beforeunload', beforeUnloadHandler)
-
-  // store handler so we can remove it on unmount
-  ;(
-    window as unknown as { __repoDetail_beforeUnloadHandler?: () => void }
-  ).__repoDetail_beforeUnloadHandler = beforeUnloadHandler
 })
 
 onUnmounted(() => {
@@ -1117,23 +1427,52 @@ onUnmounted(() => {
     streamController.value.abort()
     streamController.value = null
   }
-  // Clear LargeChat sessionStorage for current repo when RepoDetail is destroyed
-  try {
-    const key = owner.value && repoName.value ? `largechat:${owner.value}:${repoName.value}` : null
-    if (key) sessionStorage.removeItem(key)
-  } catch (e) {
-    console.warn('[RepoDetail] clear sessionStorage on unmount failed', e)
+})
+
+const normalizeReferencePath = (value?: string | null) =>
+  String(value || '')
+    .replace(/\\/g, '/')
+    .replace(/^\/+/, '')
+    .split('#')[0]
+
+const findTocItemByReference = (reference: RagSource): FileItem | null => {
+  const refUrl = reference.url ? resolveBackendStaticUrl(reference.url).split('#')[0] : ''
+  const refPath = normalizeReferencePath(reference.path)
+  const refUrlPath = normalizeReferencePath(reference.url)
+
+  const visit = (items?: FileItem[]): FileItem | null => {
+    for (const item of items || []) {
+      if (item.isDir) {
+        const child = visit(item.children)
+        if (child) return child
+        continue
+      }
+
+      const itemUrl = item.url ? resolveBackendStaticUrl(item.url).split('#')[0] : ''
+      const itemFullPath = normalizeReferencePath(item.fullPath)
+      const itemUrlPath = normalizeReferencePath(item.url)
+
+      if (refUrl && itemUrl === refUrl) return item
+      if (refPath && itemFullPath === refPath) return item
+      if (refPath && itemUrlPath.endsWith(`/${refPath}`)) return item
+      if (refUrlPath && itemUrlPath.endsWith(refUrlPath)) return item
+    }
+    return null
   }
 
-  // Remove beforeunload listener if added
-  const handler = (window as unknown as { __repoDetail_beforeUnloadHandler?: () => void })
-    .__repoDetail_beforeUnloadHandler
-  if (handler) {
-    window.removeEventListener('beforeunload', handler)
-    delete (window as unknown as { __repoDetail_beforeUnloadHandler?: () => void })
-      .__repoDetail_beforeUnloadHandler
+  for (const section of tocSections.value) {
+    if (
+      section.owner === owner.value &&
+      section.repo === repoName.value &&
+      section.platform === repoPlatform.value
+    ) {
+      const found = visit(section.items)
+      if (found) return found
+    }
   }
-})
+
+  return visit(tocSections.value.flatMap((section) => section.items || []))
+}
 
 const selectItemByNode = async (item: FileItem) => {
   if (!item || item.isDir || !item.url) return
@@ -1155,7 +1494,7 @@ const selectItemByNode = async (item: FileItem) => {
       const isMd = typeof item.url === 'string' && /\.md$/i.test(item.url)
       if (isMd || content.trim().startsWith('#') || content.includes('\n# ')) {
         const { html, headings } = renderMarkdown(content)
-        docContent.value = html
+        docContent.value = withPartialNotice(html, item.url)
         // store headings on the file item so sidebar can show them
         ;(item as FileItem).headings = headings.map((h) => ({
           level: h.level,
@@ -1163,7 +1502,7 @@ const selectItemByNode = async (item: FileItem) => {
           id: h.id,
         }))
       } else {
-        docContent.value = `<pre>${escapeHtml(content)}</pre>`
+        docContent.value = withPartialNotice(`<pre>${escapeHtml(content)}</pre>`, item.url)
       }
       await nextTick()
       if (docContentRef.value) {
@@ -1202,8 +1541,12 @@ const selectTitle = (si: number) => {
   selected.value = { section: si, item: null }
   const section = tocSections.value[si]
   if (!section) return
-  if (route.params.repoId !== section.id) {
-    router.replace({ name: 'RepoDetail', params: { repoId: section.id } })
+  if (route.params.repoId !== section.id || repoPlatform.value !== section.platform) {
+    router.replace({
+      name: 'RepoDetail',
+      params: { repoId: section.id },
+      query: { ...route.query, mode: generationMode.value, platform: section.platform },
+    })
     return
   }
   void loadDocumentation(section)
@@ -1243,6 +1586,20 @@ const handleAbort = () => {
     }
   } catch (err) {
     console.warn('Failed to abort stream', err)
+  }
+}
+
+const handleOpenReference = async (reference: RagSource) => {
+  const item = findTocItemByReference(reference)
+  if (item) {
+    await selectItemByNode(item)
+    chatVisible.value = false
+    return
+  }
+
+  const target = reference.url || reference.path
+  if (target) {
+    window.open(resolveBackendStaticUrl(target), '_blank', 'noopener')
   }
 }
 

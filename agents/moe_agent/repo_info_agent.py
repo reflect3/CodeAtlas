@@ -1,7 +1,7 @@
-"""Modified RepoInfoAgent that uses patch-free commit utilities.
+"""RepoInfoAgent for MoeAgent using patch-free commit utilities.
 
-This is a modified version of agents/repo_info_agent.py that uses local
-tools which exclude patch data from commits to avoid context window overflow.
+This module uses local tools that exclude patch data from commits to avoid
+context window overflow.
 """
 
 from config import CONFIG

@@ -1,8 +1,12 @@
+import logging
 import os
+import json
 import re
+import time
+import uuid
 from collections import defaultdict
 from datetime import datetime
-from typing import TypedDict, List, Annotated, Sequence, Tuple, Dict, Optional
+from typing import TypedDict, List, Annotated, Sequence, Tuple, Dict, Optional, Any
 from textwrap import dedent
 
 from langchain_chroma import Chroma
@@ -16,11 +20,20 @@ from sentence_transformers import CrossEncoder
 
 from config import CONFIG
 from agents.embeddings import create_embeddings
-from app.models.rag import RAGAnswerData, RAGStreamStepData
+from agents.rag_source_search import SourceCodeSearcher, should_search_source
+from app.models.rag import RAGAnswerData, RAGChatMessage, RAGSource, RAGStreamStepData
 
+
+logger = logging.getLogger(__name__)
 
 # Type alias for accumulated document: (Document, similarity_score, retrieval_round)
 AccumulatedDoc = Tuple[Document, float, int]
+
+
+class RAGAgentError(RuntimeError):
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
 
 
 class RAGState(TypedDict):
@@ -30,11 +43,16 @@ class RAGState(TypedDict):
     documents: List[Document]
     accumulated_docs: List[AccumulatedDoc]  # Accumulated docs across retrieval rounds
     answer: str
+    thinking: str
     is_sufficient: bool
     retrieval_count: int
     is_repo_related: bool
     repo_name: str
     repo_dir: str  # Key for vectorstore lookup
+    source_repo_path: Optional[str]
+    source_search_needed: bool
+    source_search_context: str
+    source_search_status: str
 
 
 class RAGAgent:
@@ -47,8 +65,19 @@ class RAGAgent:
     Features:
     - Accumulative retrieval: Documents from all retrieval rounds are accumulated
     - RRF fusion: Reciprocal Rank Fusion to merge multi-round results
-    - Cross-Encoder reranking: Fine-grained reranking using cross-encoder model
+    - Cross-Encoder reranking: Fine-grained reranking in smart/cite modes
     """
+
+    THINKING_METADATA_KEYS = (
+        "reasoning_content",
+        "reasoning_delta",
+        "reasoning",
+        "reasoning_text",
+        "thinking_delta",
+        "thinking_content",
+        "thinking",
+    )
+    SOURCE_SEARCH_REWRITE_MAX_TERMS = 12
 
     def __init__(
         self,
@@ -67,17 +96,17 @@ class RAGAgent:
     ):
         # normalize mode
         mode = (mode or "fast").lower()
-        if mode not in {"fast", "smart"}:
+        if mode not in {"fast", "smart", "cite"}:
             mode = "fast"
 
         # If user doesn't explicitly set parameters, override defaults based on mode
-        if mode == "smart":
+        if mode in {"smart", "cite"}:
             max_retrieval_attempts = 5
             retrieval_k = 10
             history_window_size = 20
             rerank_top_n = 30
         else:  # fast mode
-            max_retrieval_attempts = 3
+            max_retrieval_attempts = 1
             retrieval_k = 5
             history_window_size = 10
             rerank_top_n = 20
@@ -93,12 +122,15 @@ class RAGAgent:
         self.mode = mode
         self.memory = InMemorySaver()
         self.vectorstores = {}
+        self.repo_wiki_meta: Dict[str, Dict[str, Any]] = {}
+        self.source_searcher = SourceCodeSearcher()
 
         # RRF and reranking settings
         self.rrf_k = rrf_k
         self.rerank_top_n = rerank_top_n
         self.final_top_k = final_top_k
-        self.use_cross_encoder = use_cross_encoder
+        # Fast mode should avoid CrossEncoder cold-start and inference cost.
+        self.use_cross_encoder = use_cross_encoder and mode != "fast"
         self.cross_encoder_model = cross_encoder_model or CONFIG.RERANK_MODEL
         self._cross_encoder = None  # Lazy-loaded
 
@@ -109,14 +141,28 @@ class RAGAgent:
         """Create a filesystem-safe directory name for a model id."""
         return re.sub(r"[^A-Za-z0-9_.-]+", "_", model_name).strip("_") or "default"
 
-    def _get_vectorstore_persist_directory(self, repo_dir: str) -> str:
-        """Use a model-specific Chroma directory when the embedding model is customized."""
-        default_model = "sentence-transformers/all-MiniLM-L6-v2"
-        if self.embeddings_model_name == default_model:
-            return f"./.chroma_dbs/{repo_dir}"
+    def _embedding_model_hash(self) -> str:
+        import hashlib
 
-        model_dir = self._safe_model_path_part(self.embeddings_model_name)
-        return f"./.chroma_dbs/{repo_dir}/{model_dir}"
+        return hashlib.sha256(self.embeddings_model_name.encode("utf-8")).hexdigest()[
+            :16
+        ]
+
+    def _get_vectorstore_persist_directory(
+        self,
+        repo_dir: str,
+        doc_mode: str = "legacy",
+        wiki_fingerprint: str = "legacy",
+    ) -> str:
+        """Use doc-mode and wiki-fingerprint scoped Chroma directories."""
+        return os.path.join(
+            ".chroma_dbs",
+            repo_dir,
+            "rag",
+            doc_mode,
+            self._embedding_model_hash(),
+            wiki_fingerprint,
+        )
 
     @staticmethod
     def _extract_sources_from_docs(docs: List[Document]) -> List[str]:
@@ -126,7 +172,8 @@ class RAGAgent:
         for doc in docs or []:
             metadata = getattr(doc, "metadata", {}) or {}
             src = (
-                metadata.get("source")
+                metadata.get("source_path")
+                or metadata.get("source")
                 or metadata.get("file_path")
                 or metadata.get("path")
                 or metadata.get("absolute_source")
@@ -138,6 +185,39 @@ class RAGAgent:
             seen.add(src)
             sources.append(src)
         return sources
+
+    @staticmethod
+    def _extract_references_from_docs(docs: List[Document]) -> List[RAGSource]:
+        references: List[RAGSource] = []
+        seen = set()
+        for doc in docs or []:
+            metadata = getattr(doc, "metadata", {}) or {}
+            path = (
+                metadata.get("source_path")
+                or metadata.get("source")
+                or metadata.get("file_path")
+                or metadata.get("path")
+                or metadata.get("absolute_source")
+                or ""
+            )
+            path = str(path).replace("\\", "/").strip()
+            if not path or path in seen:
+                continue
+            seen.add(path)
+            ref_id = f"S{len(references) + 1}"
+            doc_mode = str(metadata.get("doc_mode") or "sub")
+            if doc_mode not in {"sub", "moe"}:
+                doc_mode = "sub"
+            references.append(
+                RAGSource(
+                    id=ref_id,
+                    title=str(metadata.get("source_title") or os.path.basename(path)),
+                    path=path,
+                    url=str(metadata.get("source_url") or ""),
+                    doc_mode=doc_mode,
+                )
+            )
+        return references
 
     @staticmethod
     def _create_judge_prompt(question: str, context: str) -> HumanMessage:
@@ -216,6 +296,40 @@ class RAGAgent:
         )
 
     @staticmethod
+    def _create_source_search_rewrite_prompt(
+        question: str, repo_name: str, history: str
+    ) -> HumanMessage:
+        """Create a bounded source-search-only rewrite prompt."""
+        return HumanMessage(
+            content=dedent(
+                f"""
+                Extract concise source-code search terms for repository "{repo_name}".
+
+                Conversation history:
+                {history or "(no prior conversation)"}
+
+                Current question:
+                {question}
+
+                Return ONLY valid JSON with this shape:
+                {{"query": "concise code search query", "terms": ["term1", "term2"]}}
+
+                Rules:
+                - Only the "terms" array is used for retrieval; "query" is optional
+                  diagnostic text and is not used for source-code search.
+                - Include only concrete file names, paths, class/function/API identifiers,
+                  or business/domain object terms that can plausibly appear in source code.
+                - Use recent conversation history only to resolve vague references in the
+                  current question.
+                - If the current question plus history does not identify a concrete code or
+                  business object, return {{"query": "", "terms": []}}.
+                - Keep terms short and bounded. Do not include generic words like module,
+                  implementation, where, service, function, class, 模块, 实现, 哪里.
+                """
+            ).strip(),
+        )
+
+    @staticmethod
     def _get_answer_system_prompt() -> SystemMessage:
         """Global system prompt for repository-based answering."""
         return SystemMessage(
@@ -225,6 +339,7 @@ class RAGAgent:
                 Your job is to answer questions strictly based on the provided repository context.
 
                 Global rules:
+                - Write all generated documentation in Simplified Chinese. Keep code identifiers, file paths, API names, class/function names, and configuration keys in their original language.
                 - Use ONLY the given context as your source of truth
                 - Be clear, technical, and concise
                 - Reference relevant files, functions, or code snippets when helpful
@@ -235,9 +350,15 @@ class RAGAgent:
 
     @staticmethod
     def _create_rag_generation_prompt(
-        history: str, context: str, question: str
+        history: str, context: str, question: str, cite_mode: bool = False
     ) -> HumanMessage:
         """Create user prompt for RAG-based answer generation."""
+        citation_instructions = (
+            "\n                - Cite source labels inline using [S1], [S2], etc. for repository facts"
+            "\n                - Only use citation labels that appear in the context"
+            if cite_mode
+            else ""
+        )
         return HumanMessage(
             content=dedent(
                 f"""
@@ -256,6 +377,7 @@ class RAGAgent:
                 - Use ONLY the context above to answer
                 - If the context does not contain enough information, say so directly
                 - Be specific and technical; quote or reference code and files when useful
+                {citation_instructions}
                 """
             ).strip(),
         )
@@ -292,6 +414,7 @@ class RAGAgent:
         graph.add_node("rewrite", self._rewrite_node)
         graph.add_node("retrieve", self._retrieve_node)
         graph.add_node("judge", self._judge_node)
+        graph.add_node("source_search", self._source_search_node)
         graph.add_node("generate_rag", self._generate_rag_node)
         graph.add_node("generate_direct", self._generate_direct_node)
 
@@ -299,16 +422,29 @@ class RAGAgent:
         graph.add_edge(START, "check_intent")
         graph.add_conditional_edges(
             "check_intent",
-            lambda s: "rag" if s.get("is_repo_related", False) else "direct",
-            {"rag": "rewrite", "direct": "generate_direct"},
+            lambda s: (
+                "direct"
+                if not s.get("is_repo_related", False)
+                else ("retrieve" if self.mode == "fast" else "rewrite")
+            ),
+            {
+                "retrieve": "retrieve",
+                "rewrite": "rewrite",
+                "direct": "generate_direct",
+            },
         )
         graph.add_edge("rewrite", "retrieve")
-        graph.add_edge("retrieve", "judge")
+        graph.add_conditional_edges(
+            "retrieve",
+            lambda _s: "source_search" if self.mode == "fast" else "judge",
+            {"judge": "judge", "source_search": "source_search"},
+        )
         graph.add_conditional_edges(
             "judge",
-            lambda s: "generate" if s.get("is_sufficient", False) else "retrieve",
-            {"retrieve": "retrieve", "generate": "generate_rag"},
+            lambda s: "source_search" if s.get("is_sufficient", False) else "retrieve",
+            {"retrieve": "retrieve", "source_search": "source_search"},
         )
+        graph.add_edge("source_search", "generate_rag")
         graph.add_edge("generate_rag", END)
         graph.add_edge("generate_direct", END)
 
@@ -345,7 +481,35 @@ class RAGAgent:
         repo_name = state["repo_name"]
 
         prompt = self._create_rewrite_prompt(original_question, repo_name)
-        refined_question = self._invoke_llm(prompt)
+        started = time.perf_counter()
+        try:
+            refined_question = self._invoke_llm(prompt)
+        except Exception as exc:
+            elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
+            logger.warning(
+                "rag_rewrite status=failed reason=%s mode=%s repo_dir=%s "
+                "repo_name=%s question_chars=%s elapsed_ms=%s",
+                type(exc).__name__,
+                self.mode,
+                state.get("repo_dir", ""),
+                repo_name,
+                len(original_question),
+                elapsed_ms,
+            )
+            raise
+        elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
+        changed = refined_question.strip() != original_question.strip()
+        logger.info(
+            "rag_rewrite status=ok mode=%s repo_dir=%s repo_name=%s changed=%s "
+            "question_chars=%s refined_chars=%s elapsed_ms=%s",
+            self.mode,
+            state.get("repo_dir", ""),
+            repo_name,
+            changed,
+            len(original_question),
+            len(refined_question),
+            elapsed_ms,
+        )
 
         return {
             "question": refined_question,
@@ -457,7 +621,10 @@ class RAGAgent:
                 question, k=current_k
             )
         else:
-            docs_with_scores = self._fallback_search_with_score(question, k=current_k)
+            raise RAGAgentError(
+                "INDEX_UNAVAILABLE",
+                f"No vectorstore is available for repository '{repo_dir}'.",
+            )
 
         # Build a map of source -> best (doc, score, round) for deduplication
         source_to_best: Dict[str, AccumulatedDoc] = {}
@@ -506,7 +673,8 @@ class RAGAgent:
         """Extract source identifier from document for deduplication."""
         metadata = getattr(doc, "metadata", {}) or {}
         return (
-            metadata.get("source")
+            metadata.get("source_path")
+            or metadata.get("source")
             or metadata.get("file_path")
             or metadata.get("path")
             or metadata.get("absolute_source")
@@ -516,15 +684,8 @@ class RAGAgent:
     def _fallback_search_with_score(
         self, question: str, k: int = 3
     ) -> List[Tuple[Document, float]]:
-        """Search across all vectorstores when specific repo not found."""
-        docs_with_scores = []
-        # Distribute k across vectorstores
-        per_store_k = max(1, k // max(1, len(self.vectorstores)))
-        for vs in self.vectorstores.values():
-            docs_with_scores.extend(
-                vs.similarity_search_with_score(question, k=per_store_k)
-            )
-        return docs_with_scores
+        """Deprecated: API requests must never fall back across repositories."""
+        return []
 
     def _rrf_fusion(
         self, accumulated_docs: List[AccumulatedDoc]
@@ -542,6 +703,10 @@ class RAGAgent:
         """
         if not accumulated_docs:
             return []
+
+        if self.mode == "fast":
+            ranked = sorted(accumulated_docs, key=lambda x: x[1], reverse=True)
+            return [(doc, score) for doc, score, _ in ranked[: self.final_top_k]]
 
         # Group documents by retrieval round
         rounds: Dict[int, List[Tuple[Document, float]]] = defaultdict(list)
@@ -637,16 +802,328 @@ class RAGAgent:
         if not accumulated_docs:
             return []
 
-        # Step 1: RRF fusion
         rrf_results = self._rrf_fusion(accumulated_docs)
-
-        # Step 2: Cross-Encoder reranking
         reranked_results = self._rerank_with_cross_encoder(question, rrf_results)
-
-        # Step 3: Truncate to final_top_k
         final_docs = [doc for doc, _ in reranked_results[: self.final_top_k]]
 
         return final_docs
+
+    def _source_search_node(self, state: RAGState) -> RAGState:
+        original_question = state.get("original_question", state["question"])
+        rewritten_question = state.get("question", "")
+        original_has_source_intent = should_search_source(original_question)
+        rewrite_query = ""
+        rewrite_terms: List[str] = []
+        rewrite_status = "not_attempted"
+        rewrite_reason = ""
+
+        if original_has_source_intent:
+            local_terms = self.source_searcher.analyze_query_terms(
+                original_question, rewritten_question
+            )
+            if local_terms.term_strength in {"empty", "weak"}:
+                rewrite_status = "attempted"
+                rewrite_query, rewrite_terms, rewrite_error = (
+                    self._rewrite_source_search_query(state)
+                )
+                if rewrite_error:
+                    rewrite_reason = rewrite_error
+                rewrite_term_info = self.source_searcher.analyze_query_terms(
+                    "", "", rewrite_terms=rewrite_terms
+                )
+                if rewrite_term_info.term_strength in {"effective", "strong"}:
+                    rewrite_status = "used"
+                    rewrite_reason = rewrite_term_info.term_strength
+                else:
+                    rewrite_terms = []
+                    rewrite_status = "failed" if rewrite_error else "empty"
+                    if not rewrite_reason:
+                        rewrite_reason = rewrite_term_info.term_strength
+                logger.info(
+                    "rag_source_rewrite status=%s reason=%s mode=%s repo_dir=%s "
+                    "query_chars=%s terms=%s accepted_terms=%s",
+                    rewrite_status,
+                    rewrite_reason,
+                    self.mode,
+                    state.get("repo_dir", ""),
+                    len(rewrite_query),
+                    len(rewrite_terms),
+                    len(rewrite_term_info.search_terms),
+                )
+            else:
+                rewrite_reason = f"local_terms_{local_terms.term_strength}"
+                rewrite_status = "skipped"
+                logger.info(
+                    "rag_source_rewrite status=skipped reason=%s mode=%s repo_dir=%s "
+                    "question_chars=%s rewritten_chars=%s",
+                    rewrite_reason,
+                    self.mode,
+                    state.get("repo_dir", ""),
+                    len(original_question),
+                    len(rewritten_question),
+                )
+        else:
+            rewrite_reason = "source_search_not_requested"
+            rewrite_status = "skipped"
+            logger.info(
+                "rag_source_rewrite status=skipped reason=%s mode=%s repo_dir=%s "
+                "question_chars=%s rewritten_chars=%s",
+                rewrite_reason,
+                self.mode,
+                state.get("repo_dir", ""),
+                len(original_question),
+                len(rewritten_question),
+            )
+
+        result = self.source_searcher.search(
+            original_question,
+            state.get("source_repo_path"),
+            rewritten_question=rewritten_question if original_has_source_intent else "",
+            rewrite_terms=rewrite_terms,
+            rewrite_status=rewrite_status,
+            repo_dir=state.get("repo_dir", ""),
+        )
+        reason = f" reason={result.reason}" if result.reason else ""
+        return {
+            "source_search_needed": result.needed,
+            "source_search_context": result.context,
+            "source_search_status": result.status,
+            "messages": state["messages"]
+            + [
+                SystemMessage(
+                    content=(
+                        f"[SourceSearch]: status={result.status} "
+                        f"needed={result.needed} snippets={len(result.snippets)}"
+                        f" rewrite={rewrite_status}{reason}"
+                    )
+                )
+            ],
+        }
+
+    def _rewrite_source_search_query(
+        self, state: RAGState
+    ) -> Tuple[str, List[str], str]:
+        original_question = state.get("original_question", state["question"])
+        repo_name = state.get("repo_name", "")
+        repo_dir = state.get("repo_dir", "")
+        started = time.perf_counter()
+        try:
+            prompt = self._create_source_search_rewrite_prompt(
+                original_question,
+                repo_name,
+                self._get_history(state),
+            )
+            payload = self._parse_source_search_rewrite(self._invoke_llm(prompt))
+        except Exception as exc:
+            elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
+            reason = f"{type(exc).__name__}"
+            logger.warning(
+                "rag_source_rewrite status=failed reason=%s mode=%s repo_dir=%s "
+                "repo_name=%s question_chars=%s elapsed_ms=%s",
+                reason,
+                self.mode,
+                repo_dir,
+                repo_name,
+                len(original_question),
+                elapsed_ms,
+            )
+            return "", [], reason
+        query = payload.get("query", "")
+        terms = payload.get("terms", [])
+        elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
+        logger.info(
+            "rag_source_rewrite status=attempted mode=%s repo_dir=%s repo_name=%s "
+            "question_chars=%s query_chars=%s terms=%s elapsed_ms=%s",
+            self.mode,
+            repo_dir,
+            repo_name,
+            len(original_question),
+            len(query),
+            len(terms),
+            elapsed_ms,
+        )
+        return query, terms, ""
+
+    @classmethod
+    def _parse_source_search_rewrite(cls, content: str) -> Dict[str, Any]:
+        parsed = json.loads(cls._strip_json_fences(content))
+        if not isinstance(parsed, dict):
+            return {"query": "", "terms": []}
+
+        query = str(parsed.get("query") or "").strip()[:300]
+        terms: List[str] = []
+        seen_terms = set()
+        raw_terms = parsed.get("terms")
+        if isinstance(raw_terms, list):
+            for term in raw_terms:
+                cleaned = str(term or "").strip()
+                if not cleaned:
+                    continue
+                cleaned = cleaned[:80]
+                dedupe_key = cleaned.lower()
+                if dedupe_key in seen_terms:
+                    continue
+                seen_terms.add(dedupe_key)
+                terms.append(cleaned)
+                if len(terms) >= cls.SOURCE_SEARCH_REWRITE_MAX_TERMS:
+                    break
+        return {"query": query, "terms": terms}
+
+    @staticmethod
+    def _strip_json_fences(content: str) -> str:
+        stripped = (content or "").strip()
+        if stripped.startswith("```"):
+            stripped = re.sub(r"^```(?:json)?\s*", "", stripped, flags=re.IGNORECASE)
+            stripped = re.sub(r"\s*```$", "", stripped)
+        return stripped.strip()
+
+    @staticmethod
+    def _join_source_search_query_parts(*parts: str) -> str:
+        return " ".join(part.strip() for part in parts if part and part.strip())
+
+    def _build_context_from_docs(self, docs: List[Document]) -> str:
+        if self.mode != "cite":
+            return "\n".join([doc.page_content for doc in docs])
+
+        sections = []
+        for index, doc in enumerate(docs, start=1):
+            metadata = getattr(doc, "metadata", {}) or {}
+            label = f"S{index}"
+            title = metadata.get("source_title") or metadata.get("source_path") or label
+            path = metadata.get("source_path") or metadata.get("source") or ""
+            sections.append(
+                f"[{label}] {title}\nSource path: {path}\n{doc.page_content}"
+            )
+        return "\n\n".join(sections)
+
+    @staticmethod
+    def _with_source_search_context(wiki_context: str, source_context: str) -> str:
+        if not source_context:
+            return wiki_context
+        if not wiki_context:
+            return f"Direct source-code context:\n{source_context}"
+        return (
+            "Wiki documentation context:\n"
+            f"{wiki_context}\n\n"
+            "Direct source-code context:\n"
+            f"{source_context}"
+        )
+
+    @classmethod
+    def _extract_text_value(cls, value: Any) -> str:
+        if value is None:
+            return ""
+        if isinstance(value, str):
+            return value
+        if isinstance(value, list):
+            return "".join(cls._extract_text_value(item) for item in value)
+        if isinstance(value, dict):
+            for key in ("text", "content", "summary"):
+                if key in value:
+                    text = cls._extract_text_value(value.get(key))
+                    if text:
+                        return text
+        return ""
+
+    @staticmethod
+    def _is_thinking_content_type(value: Any) -> bool:
+        if not isinstance(value, str):
+            return False
+        normalized = value.lower()
+        return "reason" in normalized or "think" in normalized
+
+    @classmethod
+    def _extract_thinking_from_mapping(cls, mapping: Dict[str, Any]) -> str:
+        for key in cls.THINKING_METADATA_KEYS:
+            if key not in mapping:
+                continue
+            text = cls._extract_text_value(mapping.get(key))
+            if text:
+                return text
+
+        for value in mapping.values():
+            if isinstance(value, dict):
+                text = cls._extract_thinking_from_mapping(value)
+                if text:
+                    return text
+            if isinstance(value, list):
+                text = cls._extract_thinking_from_content(value)
+                if text:
+                    return text
+        return ""
+
+    @classmethod
+    def _extract_thinking_from_content(cls, content: Any) -> str:
+        if not isinstance(content, list):
+            return ""
+
+        parts: List[str] = []
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            if cls._is_thinking_content_type(item.get("type")):
+                text = cls._extract_text_value(item)
+                if text:
+                    parts.append(text)
+        return "".join(parts)
+
+    @classmethod
+    def _extract_thinking_text(cls, message: Any) -> str:
+        for attr_name in ("additional_kwargs", "response_metadata"):
+            metadata = getattr(message, attr_name, None)
+            if isinstance(metadata, dict):
+                text = cls._extract_thinking_from_mapping(metadata)
+                if text:
+                    return text
+
+        return cls._extract_thinking_from_content(getattr(message, "content", None))
+
+    @classmethod
+    def _extract_answer_text(cls, message: Any) -> str:
+        content = getattr(message, "content", message)
+        if content is None:
+            return ""
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts: List[str] = []
+            for item in content:
+                if isinstance(item, dict):
+                    if cls._is_thinking_content_type(item.get("type")):
+                        continue
+                    text = cls._extract_text_value(item)
+                    if text:
+                        parts.append(text)
+                elif isinstance(item, str):
+                    parts.append(item)
+            return "".join(parts)
+        return str(content)
+
+    @staticmethod
+    def _has_citation_marker(answer: str, references: List[RAGSource]) -> bool:
+        if not answer or not references:
+            return False
+        return any(re.search(rf"\[{re.escape(ref.id)}\]", answer) for ref in references)
+
+    @staticmethod
+    def _citation_suffix(references: List[RAGSource]) -> str:
+        if not references:
+            return ""
+        lines = ["", "", "引用来源："]
+        for ref in references:
+            display = ref.title or ref.path
+            lines.append(f"- [{ref.id}] {display} ({ref.path})")
+        return "\n".join(lines)
+
+    def _ensure_citation_markers(
+        self, answer: str, references: List[RAGSource]
+    ) -> tuple[str, str]:
+        if self.mode != "cite" or not references:
+            return answer, ""
+        if self._has_citation_marker(answer, references):
+            return answer, ""
+        suffix = self._citation_suffix(references)
+        return answer + suffix, suffix
 
     def _generate_rag_node(self, state: RAGState) -> RAGState:
         """Generate answer using RAG context with RRF fusion and Cross-Encoder reranking.
@@ -664,18 +1141,25 @@ class RAGAgent:
         # Select final documents using RRF + Cross-Encoder pipeline
         final_docs = self._select_final_documents(original_question, accumulated_docs)
 
-        # Build context from final selected documents
-        context = "\n".join([doc.page_content for doc in final_docs])
+        references = self._extract_references_from_docs(final_docs)
+        context = self._with_source_search_context(
+            self._build_context_from_docs(final_docs),
+            state.get("source_search_context", ""),
+        )
 
         system_prompt = self._get_answer_system_prompt()
         user_prompt = self._create_rag_generation_prompt(
-            history, context, original_question
+            history, context, original_question, cite_mode=self.mode == "cite"
         )
         llm = CONFIG.get_llm()
-        answer = llm.invoke([system_prompt, user_prompt]).content
+        response = llm.invoke([system_prompt, user_prompt])
+        answer = self._extract_answer_text(response)
+        thinking = self._extract_thinking_text(response)
+        answer, _ = self._ensure_citation_markers(answer, references)
 
         return {
             "answer": answer,
+            "thinking": thinking,
             "documents": final_docs,  # Update documents with final selection
             "messages": state["messages"]
             + [
@@ -695,10 +1179,13 @@ class RAGAgent:
         system_prompt = self._get_answer_system_prompt()
         user_prompt = self._create_direct_generation_prompt(history, question)
         llm = CONFIG.get_llm()
-        answer = llm.invoke([system_prompt, user_prompt]).content
+        response = llm.invoke([system_prompt, user_prompt])
+        answer = self._extract_answer_text(response)
+        thinking = self._extract_thinking_text(response)
 
         return {
             "answer": answer,
+            "thinking": thinking,
             "messages": state["messages"]
             + [
                 AIMessage(content=answer),
@@ -724,97 +1211,239 @@ class RAGAgent:
             ]
         )
 
-    def _load_vectorstores(self, repo_dir: str):
-        """Load vectorstores for the given repository (internal implementation).
+    @staticmethod
+    def _normalize_source_path(path: str) -> str:
+        return path.replace("\\", "/").strip("/")
 
-        Support the following directory structures:
-        - `.wikis/{owner_repo}/...`
-        - `.wikis/sub/{owner_repo}/...`
-        - `.wikis/moe/{owner_repo}/...`
-        - and other subdirectories in `.wikis` that contain `{repo_dir}`.
-        """
+    @staticmethod
+    def _source_title_from_content(rel_path: str, content: str) -> str:
+        for line in content.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("# "):
+                title = stripped[2:].strip()
+                if title:
+                    return title
+        filename = os.path.basename(rel_path)
+        return re.sub(r"\.md$", "", filename, flags=re.IGNORECASE) or rel_path
+
+    def _default_source_files(
+        self, wiki_path: str, wiki_url: str, doc_mode: str
+    ) -> List[Dict[str, str]]:
+        source_files: List[Dict[str, str]] = []
+        for root, dirs, filenames in os.walk(wiki_path):
+            dirs[:] = [
+                name
+                for name in dirs
+                if name not in {".staging", ".backup"} and not name.startswith(".")
+            ]
+            for filename in filenames:
+                if filename == ".codeatlas_wiki.json" or not filename.lower().endswith(
+                    ".md"
+                ):
+                    continue
+                abs_path = os.path.join(root, filename)
+                rel_path = self._normalize_source_path(
+                    os.path.relpath(abs_path, wiki_path)
+                )
+                try:
+                    with open(abs_path, "r", encoding="utf-8") as fh:
+                        content = fh.read()
+                except OSError:
+                    continue
+                if not content.strip():
+                    continue
+                source_files.append(
+                    {
+                        "path": rel_path,
+                        "abs_path": os.path.abspath(abs_path),
+                        "url": f"{wiki_url.rstrip('/')}/{rel_path}" if wiki_url else "",
+                        "title": self._source_title_from_content(rel_path, content),
+                        "doc_mode": doc_mode,
+                    }
+                )
+        return source_files
+
+    @staticmethod
+    def _contains_non_empty_markdown(path: str) -> bool:
+        if not os.path.isdir(path):
+            return False
+        for root, dirs, filenames in os.walk(path):
+            dirs[:] = [
+                name
+                for name in dirs
+                if name not in {".staging", ".backup"} and not name.startswith(".")
+            ]
+            for filename in filenames:
+                if filename == ".codeatlas_wiki.json" or not filename.lower().endswith(
+                    ".md"
+                ):
+                    continue
+                try:
+                    with open(
+                        os.path.join(root, filename), "r", encoding="utf-8"
+                    ) as fh:
+                        if fh.read().strip():
+                            return True
+                except OSError:
+                    continue
+        return False
+
+    def _infer_doc_mode_from_path(self, wiki_path: str) -> Optional[str]:
+        try:
+            rel_parts = os.path.relpath(
+                os.path.abspath(wiki_path), os.path.abspath(self.wikis_dir)
+            ).split(os.sep)
+        except ValueError:
+            return None
+        if rel_parts and rel_parts[0] in {"sub", "moe"}:
+            return rel_parts[0]
+        return None
+
+    def _discover_wiki_path(self, repo_dir: str, doc_mode: str) -> Optional[str]:
+        """Find generated wiki docs for direct CLI/RAGAgent usage."""
+        if not os.path.isdir(self.wikis_dir):
+            return None
+
+        mode_order = [doc_mode] if doc_mode in {"sub", "moe"} else ["sub", "moe"]
+        platform_names = ["github", "gitee"]
+        candidate_names = [repo_dir] + [
+            f"{platform}_{repo_dir}" for platform in platform_names
+        ]
+
+        candidates: List[str] = [os.path.join(self.wikis_dir, repo_dir)]
+        for mode_name in mode_order:
+            for candidate_name in candidate_names:
+                candidates.append(
+                    os.path.join(self.wikis_dir, mode_name, candidate_name)
+                )
+
+        seen = {os.path.abspath(path) for path in candidates}
+        for root, dirs, _ in os.walk(self.wikis_dir):
+            dirs[:] = [
+                name
+                for name in sorted(dirs)
+                if name not in {".staging", ".backup"} and not name.startswith(".")
+            ]
+            for dirname in dirs:
+                if dirname not in candidate_names:
+                    continue
+                candidate = os.path.join(root, dirname)
+                candidate_abs = os.path.abspath(candidate)
+                if candidate_abs in seen:
+                    continue
+                seen.add(candidate_abs)
+                candidates.append(candidate)
+
+        for candidate in candidates:
+            if self._contains_non_empty_markdown(candidate):
+                return candidate
+        return None
+
+    def _load_vectorstores(
+        self,
+        repo_dir: str,
+        wiki_path: Optional[str] = None,
+        wiki_url: str = "",
+        doc_mode: str = "legacy",
+        wiki_fingerprint: str = "legacy",
+        source_files: Optional[List[Dict[str, str]]] = None,
+    ):
+        """Load one vectorstore for the exact wiki path selected by the service."""
         vectorstores = {}
 
-        # collect all possible directories that contain the repository documents
-        candidate_paths = []
-
-        # 1. directly in `.wikis/{repo_dir}`
-        direct_path = os.path.join(self.wikis_dir, repo_dir)
-        if os.path.isdir(direct_path):
-            candidate_paths.append(direct_path)
-
-        # 2. `.wikis/*/{repo_dir}` structure (e.g., `.wikis/sub/{repo_dir}`, `.wikis/moe/{repo_dir}`)
-        if os.path.isdir(self.wikis_dir):
-            for name in os.listdir(self.wikis_dir):
-                sub_root = os.path.join(self.wikis_dir, name)
-                if not os.path.isdir(sub_root):
-                    continue
-                nested_repo_path = os.path.join(sub_root, repo_dir)
-                if (
-                    os.path.isdir(nested_repo_path)
-                    and nested_repo_path not in candidate_paths
-                ):
-                    candidate_paths.append(nested_repo_path)
-
-        # if no directory is found, return empty
-        if not candidate_paths:
+        if wiki_path is None:
+            wiki_path = self._discover_wiki_path(repo_dir, doc_mode)
+            if wiki_path and doc_mode == "legacy":
+                doc_mode = self._infer_doc_mode_from_path(wiki_path) or doc_mode
+        if not wiki_path or not os.path.isdir(wiki_path):
             return vectorstores
 
-        # load all documents from all directories
+        source_files = source_files or self._default_source_files(
+            wiki_path, wiki_url, doc_mode
+        )
+        source_by_abs = {
+            os.path.abspath(str(item.get("abs_path") or "")): item
+            for item in source_files
+            if item.get("abs_path")
+        }
+        source_by_rel = {
+            self._normalize_source_path(str(item.get("path") or "")): item
+            for item in source_files
+            if item.get("path")
+        }
+
         repo_docs = []
         skipped_empty_docs = 0
-        for path in candidate_paths:
-            loader = DirectoryLoader(
-                path,
-                glob="**/*",
-                loader_cls=TextLoader,
-                loader_kwargs={"encoding": "utf-8", "autodetect_encoding": True},
-                show_progress=False,
+        loader = DirectoryLoader(
+            wiki_path,
+            glob="**/*.md",
+            loader_cls=TextLoader,
+            loader_kwargs={"encoding": "utf-8", "autodetect_encoding": True},
+            show_progress=False,
+        )
+        docs = loader.load()
+        for doc in docs:
+            if not (doc.page_content or "").strip():
+                skipped_empty_docs += 1
+                continue
+
+            original_source = doc.metadata.get("source")
+            abs_source = os.path.abspath(original_source) if original_source else ""
+            rel_source = ""
+            if original_source:
+                rel_source = self._normalize_source_path(
+                    os.path.relpath(original_source, wiki_path)
+                )
+            source_info = source_by_abs.get(abs_source) or source_by_rel.get(rel_source)
+            if not source_info:
+                source_info = {
+                    "path": rel_source,
+                    "abs_path": abs_source,
+                    "url": f"{wiki_url.rstrip('/')}/{rel_source}" if wiki_url else "",
+                    "title": self._source_title_from_content(
+                        rel_source, doc.page_content
+                    ),
+                    "doc_mode": doc_mode,
+                }
+
+            source_path = self._normalize_source_path(
+                str(source_info.get("path") or rel_source)
             )
-            docs = loader.load()
-            for doc in docs:
-                if not (doc.page_content or "").strip():
-                    skipped_empty_docs += 1
-                    continue
+            if (
+                not source_path
+                or ".staging/" in source_path
+                or ".backup/" in source_path
+            ):
+                continue
+            if os.path.basename(source_path) == ".codeatlas_wiki.json":
+                continue
 
-                # Preserve original loader source (usually the absolute file path)
-                original_source = doc.metadata.get("source")
-                if original_source:
-                    # Store original absolute path for debugging / advanced use-cases
-                    doc.metadata.setdefault("absolute_source", original_source)
+            doc.metadata["absolute_source"] = str(
+                source_info.get("abs_path") or abs_source
+            )
+            doc.metadata["source"] = source_path
+            doc.metadata["source_path"] = source_path
+            doc.metadata["source_url"] = str(source_info.get("url") or "")
+            doc.metadata["source_title"] = str(
+                source_info.get("title")
+                or self._source_title_from_content(source_path, doc.page_content)
+            )
+            doc.metadata["doc_mode"] = str(source_info.get("doc_mode") or doc_mode)
+            repo_docs.append(doc)
 
-                    # Normalize source path to be relative to the wikis root so callers
-                    # can directly use it as a display path or build URLs.
-                    try:
-                        rel_source = os.path.relpath(original_source, self.wikis_dir)
-                    except ValueError:
-                        # Fallback to the original value if relpath fails on some OS edge cases
-                        rel_source = original_source
-                    doc.metadata["source"] = rel_source
-                else:
-                    # If loader didn't set a source, at least record the directory
-                    doc.metadata["source"] = os.path.relpath(path, self.wikis_dir)
-
-                # Also mark which wiki sub-directory this document came from
-                doc.metadata["wiki_dir"] = os.path.relpath(path, self.wikis_dir)
-                repo_docs.append(doc)
-
-        # if no documents are available, return empty
         if not repo_docs:
             return vectorstores
 
-        # merge all documents into the same collection (by repo_dir)
         vectorstore = Chroma(
             collection_name=repo_dir,
             embedding_function=create_embeddings(self.embeddings_model_name),
-            persist_directory=self._get_vectorstore_persist_directory(repo_dir),
+            persist_directory=self._get_vectorstore_persist_directory(
+                repo_dir, doc_mode, wiki_fingerprint
+            ),
         )
 
         if not vectorstore.get()["ids"]:
-            print(
-                f"Indexing documents for: {repo_dir} "
-                f"from {len(candidate_paths)} wiki directories"
-            )
+            print(f"Indexing documents for: {repo_dir} from {wiki_path}")
             if skipped_empty_docs:
                 print(f"Skipped {skipped_empty_docs} empty wiki documents")
             vectorstore.add_documents(repo_docs)
@@ -822,6 +1451,12 @@ class RAGAgent:
             print(f"Using existing vectorstore for: {repo_dir}")
 
         vectorstores[repo_dir] = vectorstore
+        self.repo_wiki_meta[repo_dir] = {
+            "wiki_path": wiki_path,
+            "wiki_url": wiki_url,
+            "doc_mode": doc_mode,
+            "wiki_fingerprint": wiki_fingerprint,
+        }
         return vectorstores
 
     def _stream_and_print(self, stream):
@@ -859,40 +1494,93 @@ class RAGAgent:
             f.write(f"State: {state}\n")
             f.write("-" * 40 + "\n")
 
+    @staticmethod
+    def _history_to_messages(
+        history_messages: Optional[Sequence[RAGChatMessage]] = None,
+    ) -> List[BaseMessage]:
+        messages: List[BaseMessage] = []
+        for item in list(history_messages or [])[-20:]:
+            content = (item.content or "")[:4000]
+            if not content.strip():
+                continue
+            if item.role == "assistant":
+                messages.append(AIMessage(content=content))
+            else:
+                messages.append(HumanMessage(content=content))
+        return messages
+
     def _build_initial_state(
-        self, question: str, repo_name: str, repo_dir: str
+        self,
+        question: str,
+        repo_name: str,
+        repo_dir: str,
+        source_repo_path: Optional[str] = None,
+        history_messages: Optional[Sequence[RAGChatMessage]] = None,
     ) -> RAGState:
         """Build initial RAGState for a query."""
         return {
-            "messages": [],
+            "messages": self._history_to_messages(history_messages),
             "question": question,
             "original_question": question,
             "documents": [],
             "accumulated_docs": [],
             "answer": "",
+            "thinking": "",
             "is_sufficient": False,
             "retrieval_count": 0,
             "is_repo_related": False,
             "repo_name": repo_name,
             "repo_dir": repo_dir,
+            "source_repo_path": source_repo_path,
+            "source_search_needed": False,
+            "source_search_context": "",
+            "source_search_status": "not_run",
         }
 
     # =========================================================================
     # Public API methods
     # =========================================================================
 
-    def init_repo(self, repo_dir: str) -> None:
+    def init_repo(
+        self,
+        repo_dir: str,
+        wiki_path: Optional[str] = None,
+        wiki_url: str = "",
+        doc_mode: str = "legacy",
+        wiki_fingerprint: str = "legacy",
+        source_files: Optional[List[Dict[str, str]]] = None,
+    ) -> None:
         """Initialize vectorstore for a repository.
 
         Args:
             repo_dir: Repository directory name (e.g., "owner_repo")
         """
         if repo_dir in self.vectorstores:
-            # Already initialized, skip
-            return
-        self.vectorstores = self._load_vectorstores(repo_dir)
+            meta = self.repo_wiki_meta.get(repo_dir) or {}
+            if (
+                meta.get("wiki_path") == wiki_path
+                and meta.get("doc_mode") == doc_mode
+                and meta.get("wiki_fingerprint") == wiki_fingerprint
+            ):
+                return
+        self.vectorstores = self._load_vectorstores(
+            repo_dir,
+            wiki_path=wiki_path,
+            wiki_url=wiki_url,
+            doc_mode=doc_mode,
+            wiki_fingerprint=wiki_fingerprint,
+            source_files=source_files,
+        )
 
-    def ask(self, question: str, repo_name: str, repo_dir: str) -> RAGAnswerData:
+    def ask(
+        self,
+        question: str,
+        repo_name: str,
+        repo_dir: str,
+        source_repo_path: Optional[str] = None,
+        history_messages: Optional[Sequence[RAGChatMessage]] = None,
+        thread_id: Optional[str] = None,
+    ) -> RAGAnswerData:
         """Synchronously answer a question about a repository.
 
         Args:
@@ -903,8 +1591,14 @@ class RAGAgent:
         Returns:
             RAGAnswerData with answer and sources
         """
-        state = self._build_initial_state(question, repo_name, repo_dir)
-        thread_id = f"{repo_dir}-api"
+        state = self._build_initial_state(
+            question,
+            repo_name,
+            repo_dir,
+            source_repo_path=source_repo_path,
+            history_messages=history_messages,
+        )
+        thread_id = thread_id or f"{repo_dir}-api-{uuid.uuid4().hex}"
 
         final_state = self.app.invoke(
             state,
@@ -915,10 +1609,26 @@ class RAGAgent:
         )
 
         answer = final_state.get("answer", "") or ""
-        sources = self._extract_sources_from_docs(final_state.get("documents") or [])
-        return RAGAnswerData(answer=answer, sources=sources)
+        thinking = final_state.get("thinking", "") or ""
+        documents = final_state.get("documents") or []
+        sources = self._extract_sources_from_docs(documents)
+        references = self._extract_references_from_docs(documents)
+        return RAGAnswerData(
+            answer=answer,
+            thinking=thinking,
+            sources=sources,
+            references=references,
+        )
 
-    def stream(self, question: str, repo_name: str, repo_dir: str):
+    def stream(
+        self,
+        question: str,
+        repo_name: str,
+        repo_dir: str,
+        source_repo_path: Optional[str] = None,
+        history_messages: Optional[Sequence[RAGChatMessage]] = None,
+        thread_id: Optional[str] = None,
+    ):
         """Stream the RAG answering process step by step with true token streaming.
 
         For the Generate phase, uses LLM streaming to yield tokens incrementally,
@@ -933,8 +1643,14 @@ class RAGAgent:
             RAGStreamStepData for each step in the process.
             During Generate phase, yields incremental tokens via the `delta` field.
         """
-        state = self._build_initial_state(question, repo_name, repo_dir)
-        thread_id = f"{repo_dir}-api"
+        state = self._build_initial_state(
+            question,
+            repo_name,
+            repo_dir,
+            source_repo_path=source_repo_path,
+            history_messages=history_messages,
+        )
+        thread_id = thread_id or f"{repo_dir}-api-{uuid.uuid4().hex}"
 
         # Track state for streaming generation
         last_state = None
@@ -958,7 +1674,16 @@ class RAGAgent:
             # For non-Generate nodes, yield state without sources
             # (sources are only finalized after RRF+reranking in Generate phase)
             answer = s.get("answer", "") or ""
-            yield RAGStreamStepData(answer=answer, delta=None, node=node, sources=[])
+            thinking = s.get("thinking", "") or ""
+            yield RAGStreamStepData(
+                answer=answer,
+                delta=None,
+                thinking=thinking,
+                thinking_delta=None,
+                node=node,
+                sources=[],
+                references=[],
+            )
             last_state = s
 
         # Now handle the Generate phase with true token streaming
@@ -987,36 +1712,68 @@ class RAGAgent:
             final_docs = self._select_final_documents(
                 original_question, accumulated_docs
             )
-            context = "\n".join([doc.page_content for doc in final_docs])
+            context = self._with_source_search_context(
+                self._build_context_from_docs(final_docs),
+                state.get("source_search_context", ""),
+            )
             user_prompt = self._create_rag_generation_prompt(
-                history, context, original_question
+                history, context, original_question, cite_mode=self.mode == "cite"
             )
             sources = self._extract_sources_from_docs(final_docs)
+            references = self._extract_references_from_docs(final_docs)
         else:
             # Direct generation without RAG context
             user_prompt = self._create_direct_generation_prompt(
                 history, original_question
             )
             sources = []
+            references = []
             final_docs = []
 
         # Stream the LLM response token by token
         accumulated_answer = ""
+        accumulated_thinking = ""
         for chunk in llm.stream([system_prompt, user_prompt]):
-            token = chunk.content if hasattr(chunk, "content") else str(chunk)
-            if token:
+            token = self._extract_answer_text(chunk)
+            thinking_token = self._extract_thinking_text(chunk)
+            if token or thinking_token:
                 accumulated_answer += token
+                accumulated_thinking += thinking_token
                 yield RAGStreamStepData(
                     answer=accumulated_answer,
-                    delta=token,
+                    delta=token or None,
+                    thinking=accumulated_thinking,
+                    thinking_delta=thinking_token or None,
                     node="Generate",
                     sources=sources,
+                    references=references,
                 )
 
-        # Final yield with complete answer (no delta, indicates completion)
-        if accumulated_answer:
+        final_answer, suffix = self._ensure_citation_markers(
+            accumulated_answer, references
+        )
+        if suffix:
+            accumulated_answer = final_answer
             yield RAGStreamStepData(
-                answer=accumulated_answer, delta=None, node="Generate", sources=sources
+                answer=accumulated_answer,
+                delta=suffix,
+                thinking=accumulated_thinking,
+                thinking_delta=None,
+                node="Generate",
+                sources=sources,
+                references=references,
+            )
+
+        # Final yield with complete answer (no delta, indicates completion)
+        if accumulated_answer or accumulated_thinking:
+            yield RAGStreamStepData(
+                answer=accumulated_answer,
+                delta=None,
+                thinking=accumulated_thinking,
+                thinking_delta=None,
+                node="Generate",
+                sources=sources,
+                references=references,
             )
 
     @staticmethod
@@ -1045,6 +1802,7 @@ class RAGAgent:
             "documents": [],
             "accumulated_docs": [],
             "answer": "",
+            "thinking": "",
             "is_sufficient": False,
             "retrieval_count": 0,
             "is_repo_related": False,

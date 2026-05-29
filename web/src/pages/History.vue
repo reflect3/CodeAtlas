@@ -5,7 +5,7 @@
     <div class="history-container">
       <header class="history-header">
         <h1 class="title">Which repo would you like to understand?</h1>
-        <p class="subtitle">Browse repositories that already have generated documentation.</p>
+        <p class="subtitle">Browse published documentation and recent generation tasks.</p>
       </header>
 
       <div v-if="loading" class="status-text">Loading history...</div>
@@ -39,15 +39,24 @@
           <!-- History tiles -->
           <div
             v-for="(item, index) in groupedWikis"
-            :key="`${item.owner}/${item.repo}`"
+            :key="`${item.platform}:${item.owner}/${item.repo}`"
             class="repo-card"
+            :class="`status-${statusClass(item)}`"
             :style="{ animationDelay: `${(index + 1) * 0.05}s` }"
             @click="goDetail(item)"
           >
             <div class="repo-main">
-              <h2 class="repo-name" :title="`${item.owner} / ${item.repo}`">
-                {{ item.owner }} / {{ item.repo }}
-              </h2>
+              <div class="repo-title-row">
+                <h2 class="repo-name" :title="`${item.owner} / ${item.repo}`">
+                  <span class="repo-owner">{{ item.owner }}</span>
+                  <span class="repo-sep">/</span>
+                  <span class="repo-repo">{{ item.repo }}</span>
+                </h2>
+                <span class="history-status" :class="statusClass(item)">
+                  <span class="status-dot" aria-hidden="true"></span>
+                  {{ statusLabel(item) }}
+                </span>
+              </div>
               <div class="repo-footer">
                 <div class="mode-selector-wrapper">
                   <div class="mode-toggle">
@@ -67,24 +76,53 @@
                   </div>
                 </div>
                 <p class="repo-meta">
-                  {{ item.currentInfo?.total_files || 0 }} files ·
-                  <span class="time">{{ formatTime(item.currentInfo?.generated_at) }}</span>
+                  {{ metaText(item) }}
                 </p>
               </div>
             </div>
-            <button class="enter-btn" aria-label="Open repo" @click.stop="goDetail(item)">
-              <i class="fas fa-arrow-right"></i>
-            </button>
-            <button
-              class="delete-btn"
-              :class="{ deleting: isDeleting(item) }"
-              :disabled="isDeleting(item)"
-              :title="isDeleting(item) ? 'Deleting repo' : 'Delete repo'"
-              aria-label="Delete repo"
-              @click.stop="openDeleteConfirm(item)"
-            >
-              <i :class="isDeleting(item) ? 'fas fa-spinner fa-spin' : 'fas fa-trash'"></i>
-            </button>
+            <div class="card-actions">
+              <div class="action-group">
+                <button
+                  v-if="currentTask(item)"
+                  class="enter-btn"
+                  aria-label="View task"
+                  title="View task"
+                  @click.stop="openCurrentTask(item)"
+                >
+                  <i class="fas fa-list"></i>
+                </button>
+                <button
+                  v-if="canRetry(item)"
+                  class="enter-btn"
+                  :disabled="isRetrying(item)"
+                  aria-label="Retry task"
+                  title="Retry task"
+                  @click.stop="retryTask(item)"
+                >
+                  <i :class="isRetrying(item) ? 'fas fa-spinner fa-spin' : 'fas fa-rotate'"></i>
+                </button>
+                <button
+                  v-if="item.currentInfo"
+                  class="enter-btn"
+                  aria-label="Open repo"
+                  title="Open document"
+                  @click.stop="openDocument(item)"
+                >
+                  <i class="fas fa-arrow-right"></i>
+                </button>
+              </div>
+              <button
+                v-if="canDelete(item)"
+                class="delete-btn"
+                :class="{ deleting: isDeleting(item) }"
+                :disabled="isDeleting(item)"
+                :title="deleteButtonTitle(item)"
+                :aria-label="deleteButtonLabel(item)"
+                @click.stop="openDeleteConfirm(item)"
+              >
+                <i :class="isDeleting(item) ? 'fas fa-spinner fa-spin' : 'fas fa-trash'"></i>
+              </button>
+            </div>
           </div>
         </div>
       </template>
@@ -92,19 +130,24 @@
 
     <div v-if="deleteTarget" class="modal-backdrop" @click.self="closeDeleteConfirm">
       <div class="confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="delete-title">
-        <h2 id="delete-title">Delete repository docs?</h2>
+        <h2 id="delete-title">{{ deleteDialogTitle(deleteTarget) }}</h2>
         <p>
-          {{ deleteTarget.owner }} / {{ deleteTarget.repo }} 的 SUB/MOE 文档、本地仓库和
-          RAG 索引都会被删除。
+          {{ deleteDialogMessage(deleteTarget) }}
         </p>
         <div class="dialog-actions">
-          <button class="cancel-btn" :disabled="isDeleting(deleteTarget)" @click="closeDeleteConfirm">
+          <button
+            class="cancel-btn"
+            :disabled="isDeleting(deleteTarget)"
+            @click="closeDeleteConfirm"
+          >
             Cancel
           </button>
-          <button class="confirm-delete-btn" :disabled="isDeleting(deleteTarget)" @click="confirmDelete">
-            <i
-              :class="isDeleting(deleteTarget) ? 'fas fa-spinner fa-spin' : 'fas fa-trash'"
-            ></i>
+          <button
+            class="confirm-delete-btn"
+            :disabled="isDeleting(deleteTarget)"
+            @click="confirmDelete"
+          >
+            <i :class="isDeleting(deleteTarget) ? 'fas fa-spinner fa-spin' : 'fas fa-trash'"></i>
             Delete
           </button>
         </div>
@@ -117,28 +160,46 @@
 import { onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import TopControls from '../components/TopControls.vue'
-import { deleteRepoDocs, listDocs, type BaseResponse } from '../utils/request'
+import {
+  deleteRepoDocs,
+  listDocs,
+  listGenerationTasks,
+  retryGenerationTask,
+  type BaseResponse,
+  type TaskSummary,
+} from '../utils/request'
+
+type DocMode = 'sub' | 'moe'
 
 interface WikiItem {
   owner: string
   repo: string
+  platform?: string
   wiki_path: string
   wiki_url: string
   total_files: number
   generated_at: string
-  mode: string
+  updated_at?: string
+  mode: DocMode
+  artifact_key?: string
+  request_key?: string
+}
+
+interface ModeHistoryState {
+  wiki?: WikiItem
+  task?: TaskSummary
 }
 
 interface GroupedWikiItem {
   owner: string
   repo: string
-  modes: string[]
-  selectedMode: 'sub' | 'moe'
+  platform: string
+  modes: DocMode[]
+  selectedMode: DocMode
   currentInfo: WikiItem | null
-  allModes: {
-    sub?: WikiItem
-    moe?: WikiItem
-  }
+  allModes: Partial<Record<DocMode, WikiItem>>
+  modeStates: Partial<Record<DocMode, ModeHistoryState>>
+  updatedAt: string
 }
 
 interface ListData {
@@ -147,26 +208,95 @@ interface ListData {
 }
 
 const router = useRouter()
+const modes: DocMode[] = ['sub', 'moe']
 const wikis = ref<WikiItem[]>([])
+const tasks = ref<TaskSummary[]>([])
 const groupedWikis = ref<GroupedWikiItem[]>([])
 const loading = ref(false)
 const error = ref('')
 const notice = ref('')
 const deletingKeys = ref<Set<string>>(new Set())
+const retryingTaskId = ref<string | null>(null)
 const deleteTarget = ref<GroupedWikiItem | null>(null)
 
-const repoKey = (owner: string, repo: string) => `${owner}_${repo}`
+const repoKey = (platform: string, owner: string, repo: string) => `${platform}:${owner}/${repo}`
+const artifactKey = (platform: string, owner: string, repo: string, mode: DocMode) =>
+  `${platform}:${owner}/${repo}:${mode}`
+
+const toTimestamp = (value?: string | null) => {
+  if (!value) return 0
+  const parsed = Date.parse(value)
+  return Number.isNaN(parsed) ? 0 : parsed
+}
+
+const wikiUpdatedAt = (wiki?: WikiItem) => wiki?.updated_at || wiki?.generated_at || ''
+
+const taskUpdatedAt = (task?: TaskSummary) => task?.runtime_snapshot.updated_at || ''
+
+const isActiveTask = (task?: TaskSummary) => {
+  const status = task?.runtime_snapshot.status
+  return status === 'queued' || status === 'running'
+}
+
+const isRetryableTask = (task?: TaskSummary) => {
+  const status = task?.runtime_snapshot.status
+  return status === 'failed' || status === 'canceled'
+}
+
+const newerTask = (left?: TaskSummary, right?: TaskSummary) => {
+  if (!left) return right
+  if (!right) return left
+  return toTimestamp(right.runtime_snapshot.updated_at) >
+    toTimestamp(left.runtime_snapshot.updated_at)
+    ? right
+    : left
+}
+
+const chooseDisplayedTask = (current: TaskSummary | undefined, candidate: TaskSummary) => {
+  if (!current) return candidate
+  const currentActive = isActiveTask(current)
+  const candidateActive = isActiveTask(candidate)
+  if (candidateActive && !currentActive) return candidate
+  if (currentActive && !candidateActive) return current
+  if (candidateActive && currentActive && current.task_id !== candidate.task_id) {
+    console.warn('Multiple active generation tasks found for one artifact key.', {
+      current_task_id: current.task_id,
+      candidate_task_id: candidate.task_id,
+      artifact_key: candidate.request_snapshot.artifact_key,
+    })
+  }
+  return newerTask(current, candidate)!
+}
+
+const wikiMatchesTask = (wiki: WikiItem | undefined, task: TaskSummary | undefined) => {
+  if (!wiki || !task) return false
+  const req = task.request_snapshot.normalized_request
+  const expectedArtifactKey =
+    wiki.artifact_key || artifactKey(req.platform, req.owner, req.repo, req.doc_mode)
+  return (
+    expectedArtifactKey === task.request_snapshot.artifact_key &&
+    (!wiki.request_key || wiki.request_key === task.request_snapshot.request_key)
+  )
+}
 
 const fetchHistory = async () => {
   loading.value = true
   error.value = ''
   notice.value = ''
   try {
-    const res: BaseResponse<ListData> = await listDocs()
+    const [docsRes, tasksRes] = await Promise.all([
+      listDocs() as Promise<BaseResponse<ListData>>,
+      listGenerationTasks(100),
+    ])
+    const res = docsRes
     if (res.code !== 200) {
       throw new Error(res.message || 'Failed to load history')
     }
+    if (tasksRes.code !== 200) {
+      throw new Error(tasksRes.message || 'Failed to load generation tasks')
+    }
     wikis.value = res.data?.wikis || []
+    tasks.value = tasksRes.data?.tasks || []
     groupWikisByRepo()
   } catch (err) {
     console.error(err)
@@ -179,67 +309,124 @@ const fetchHistory = async () => {
 const groupWikisByRepo = () => {
   const grouped = new Map<string, GroupedWikiItem>()
 
-  for (const wiki of wikis.value) {
-    if (wiki.total_files <= 0) continue
-    const key = `${wiki.owner}_${wiki.repo}`
-
+  const ensureGroup = (platform: string, owner: string, repo: string) => {
+    const key = repoKey(platform, owner, repo)
     if (!grouped.has(key)) {
       grouped.set(key, {
-        owner: wiki.owner,
-        repo: wiki.repo,
+        owner,
+        repo,
+        platform,
         modes: [],
         selectedMode: 'sub',
         currentInfo: null,
         allModes: {},
+        modeStates: {},
+        updatedAt: '',
       })
     }
-
-    const item = grouped.get(key)!
-
-    if (!item.modes.includes(wiki.mode)) {
-      item.modes.push(wiki.mode)
-    }
-    item.allModes[wiki.mode as 'sub' | 'moe'] = wiki
+    return grouped.get(key)!
   }
 
-  // Set default selected mode for each grouped item (prefer sub if available, otherwise moe)
-  grouped.forEach((item) => {
-    // Only select from modes that have documents
-    if (item.modes.length > 0) {
-      // Prefer 'sub' if available, otherwise use the first available mode
-      if (item.modes.includes('sub')) {
-        item.selectedMode = 'sub'
-      } else if (item.modes.includes('moe')) {
-        item.selectedMode = 'moe'
-      } else {
-        // Fallback to first available mode
-        item.selectedMode = item.modes[0] as 'sub' | 'moe'
-      }
-    } else {
-      // No modes with documents, reset to default
-      item.selectedMode = 'sub'
-    }
+  const addMode = (item: GroupedWikiItem, mode: DocMode) => {
+    if (!item.modes.includes(mode)) item.modes.push(mode)
+  }
 
-    // Set current info for the selected mode
+  for (const wiki of wikis.value) {
+    if (wiki.total_files <= 0) continue
+    if (!modes.includes(wiki.mode)) continue
+    const platform = wiki.platform || 'github'
+    const item = ensureGroup(platform, wiki.owner, wiki.repo)
+    addMode(item, wiki.mode)
+    item.allModes[wiki.mode] = wiki
+    item.modeStates[wiki.mode] = {
+      ...(item.modeStates[wiki.mode] || {}),
+      wiki,
+    }
+  }
+
+  for (const task of tasks.value) {
+    const req = task.request_snapshot.normalized_request
+    if (!modes.includes(req.doc_mode)) continue
+    const item = ensureGroup(req.platform, req.owner, req.repo)
+    const mode = req.doc_mode
+
+    const state = item.modeStates[mode] || {}
+    if (task.runtime_snapshot.status === 'succeeded') {
+      if (state.wiki && !wikiMatchesTask(state.wiki, task)) {
+        console.warn('Succeeded task does not match published wiki metadata.', {
+          task_id: task.task_id,
+          artifact_key: task.request_snapshot.artifact_key,
+          request_key: task.request_snapshot.request_key,
+          wiki_artifact_key: state.wiki?.artifact_key,
+          wiki_request_key: state.wiki?.request_key,
+        })
+        continue
+      }
+      addMode(item, mode)
+      state.task = chooseDisplayedTask(state.task, task)
+    } else {
+      addMode(item, mode)
+      state.task = chooseDisplayedTask(state.task, task)
+    }
+    item.modeStates[mode] = state
+  }
+
+  grouped.forEach((item) => {
+    item.modes = modes.filter((mode) => item.modes.includes(mode))
+    const activeMode = item.modes.find((mode) => isActiveTask(item.modeStates[mode]?.task))
+    const publishedMode = item.modes.find((mode) => item.modeStates[mode]?.wiki)
+    const taskMode = item.modes.find((mode) => item.modeStates[mode]?.task)
+    item.selectedMode = activeMode || publishedMode || taskMode || 'sub'
     item.currentInfo = item.allModes[item.selectedMode] || null
+
+    const latest = item.modes.reduce((max, mode) => {
+      const state = item.modeStates[mode]
+      return Math.max(
+        max,
+        toTimestamp(wikiUpdatedAt(state?.wiki)),
+        toTimestamp(taskUpdatedAt(state?.task))
+      )
+    }, 0)
+    item.updatedAt = latest ? new Date(latest).toISOString() : ''
   })
 
-  groupedWikis.value = Array.from(grouped.values()).filter((item) => item.modes.length > 0)
+  groupedWikis.value = Array.from(grouped.values())
+    .filter((item) => item.modes.length > 0)
+    .sort((left, right) => toTimestamp(right.updatedAt) - toTimestamp(left.updatedAt))
 }
 
 const selectMode = (item: GroupedWikiItem, mode: string) => {
   if (mode !== 'sub' && mode !== 'moe') return
   if (!item.modes.includes(mode)) return
-  item.selectedMode = mode as 'sub' | 'moe'
-  item.currentInfo = item.allModes[mode as 'sub' | 'moe'] || null
+  item.selectedMode = mode
+  item.currentInfo = item.allModes[mode] || null
 }
 
 const goDetail = (item: GroupedWikiItem) => {
+  const task = currentTask(item)
+  if ((task && isActiveTask(task)) || !item.currentInfo) {
+    openCurrentTask(item)
+    return
+  }
+  openDocument(item)
+}
+
+const openDocument = (item: GroupedWikiItem) => {
+  if (!item.currentInfo) return
   router.push({
     name: 'RepoDetail',
     params: { repoId: `${item.owner}_${item.repo}` },
-    query: { mode: item.selectedMode, source: 'history' },
+    query: { mode: item.selectedMode, platform: item.platform, source: 'history' },
   })
+}
+
+const openTask = (taskId: string) => {
+  router.push({ name: 'TaskDetail', params: { taskId } })
+}
+
+const openCurrentTask = (item: GroupedWikiItem) => {
+  const task = currentTask(item)
+  if (task) openTask(task.task_id)
 }
 
 const goHome = () => {
@@ -253,7 +440,110 @@ const formatTime = (iso: string | undefined) => {
   return d.toLocaleString()
 }
 
-const isDeleting = (item: GroupedWikiItem) => deletingKeys.value.has(repoKey(item.owner, item.repo))
+const isDeleting = (item: GroupedWikiItem) =>
+  deletingKeys.value.has(repoKey(item.platform, item.owner, item.repo))
+
+const currentState = (item: GroupedWikiItem) => item.modeStates[item.selectedMode]
+
+const currentTask = (item: GroupedWikiItem) => currentState(item)?.task || null
+
+const hasPublishedDocs = (item: GroupedWikiItem) => Boolean(item.currentInfo)
+
+const canRetry = (item: GroupedWikiItem) => isRetryableTask(currentTask(item) || undefined)
+
+const isRetrying = (item: GroupedWikiItem) => currentTask(item)?.task_id === retryingTaskId.value
+
+const hasTerminalTaskOnly = (item: GroupedWikiItem) => {
+  const task = currentTask(item)
+  return Boolean(task && !item.currentInfo && !isActiveTask(task))
+}
+
+const canDelete = (item: GroupedWikiItem) => hasPublishedDocs(item) || hasTerminalTaskOnly(item)
+
+const deleteButtonLabel = (item: GroupedWikiItem) =>
+  hasPublishedDocs(item) ? 'Delete repo' : 'Delete repo history'
+
+const deleteButtonTitle = (item: GroupedWikiItem) =>
+  isDeleting(item)
+    ? hasPublishedDocs(item)
+      ? 'Deleting repo'
+      : 'Deleting task history'
+    : deleteButtonLabel(item)
+
+const deleteDialogTitle = (item: GroupedWikiItem) =>
+  hasPublishedDocs(item) ? 'Delete repository?' : 'Delete repository history?'
+
+const deleteDialogMessage = (item: GroupedWikiItem) =>
+  hasPublishedDocs(item)
+    ? `${item.owner} / ${item.repo} 的本地文档、克隆仓库和索引会被删除。`
+    : `${item.owner} / ${item.repo} 的终态任务记录、克隆仓库和缓存会被删除。`
+
+const statusLabel = (item: GroupedWikiItem) => {
+  const task = currentTask(item)
+  if (task?.runtime_snapshot.status === 'running' && task.runtime_snapshot.cancel_requested) {
+    return 'canceling'
+  }
+  if (task?.runtime_snapshot.status === 'queued' && task.runtime_snapshot.queue_position) {
+    return `queued #${task.runtime_snapshot.queue_position}`
+  }
+  if (task && task.runtime_snapshot.status !== 'succeeded') {
+    return task.runtime_snapshot.status
+  }
+  if (
+    task?.runtime_snapshot.status === 'succeeded' &&
+    !wikiMatchesTask(item.currentInfo || undefined, task)
+  ) {
+    return 'succeeded'
+  }
+  return item.currentInfo ? 'published' : 'task'
+}
+
+const statusClass = (item: GroupedWikiItem) => {
+  const task = currentTask(item)
+  if (task?.runtime_snapshot.status === 'running' && task.runtime_snapshot.cancel_requested)
+    return 'canceling'
+  return task?.runtime_snapshot.status || 'published'
+}
+
+const metaText = (item: GroupedWikiItem) => {
+  const task = currentTask(item)
+  if (task && isActiveTask(task)) {
+    const snapshot = task.runtime_snapshot
+    return `${snapshot.stage} · ${snapshot.progress}% · ${formatTime(snapshot.updated_at)}`
+  }
+  if (task && isRetryableTask(task)) {
+    const prefix = item.currentInfo
+      ? `${item.currentInfo.total_files} files · last task`
+      : task.runtime_snapshot.status
+    return `${prefix} · ${formatTime(task.runtime_snapshot.updated_at)}`
+  }
+  if (task?.runtime_snapshot.status === 'succeeded' && !item.currentInfo) {
+    return `Succeeded · ${formatTime(task.runtime_snapshot.updated_at)}`
+  }
+  if (item.currentInfo) {
+    return `${item.currentInfo.total_files || 0} files · ${formatTime(wikiUpdatedAt(item.currentInfo))}`
+  }
+  return formatTime(item.updatedAt)
+}
+
+const retryTask = async (item: GroupedWikiItem) => {
+  const task = currentTask(item)
+  if (!task || retryingTaskId.value) return
+  retryingTaskId.value = task.task_id
+  error.value = ''
+  try {
+    const res = await retryGenerationTask(task.task_id)
+    if (res.code !== 200) {
+      throw new Error(res.message || 'Retry failed')
+    }
+    router.push({ name: 'TaskDetail', params: { taskId: res.data.task_id } })
+  } catch (err) {
+    console.error(err)
+    error.value = err instanceof Error ? `重试任务失败：${err.message}` : '重试任务失败。'
+  } finally {
+    retryingTaskId.value = null
+  }
+}
 
 const openDeleteConfirm = (item: GroupedWikiItem) => {
   if (isDeleting(item)) return
@@ -269,19 +559,13 @@ const closeDeleteConfirm = () => {
 
 const setDeleting = (item: GroupedWikiItem, value: boolean) => {
   const next = new Set(deletingKeys.value)
-  const key = repoKey(item.owner, item.repo)
+  const key = repoKey(item.platform, item.owner, item.repo)
   if (value) {
     next.add(key)
   } else {
     next.delete(key)
   }
   deletingKeys.value = next
-}
-
-const removeRepoFromHistory = (item: GroupedWikiItem) => {
-  const key = repoKey(item.owner, item.repo)
-  wikis.value = wikis.value.filter((wiki) => repoKey(wiki.owner, wiki.repo) !== key)
-  groupedWikis.value = groupedWikis.value.filter((wiki) => repoKey(wiki.owner, wiki.repo) !== key)
 }
 
 const confirmDelete = async () => {
@@ -293,17 +577,25 @@ const confirmDelete = async () => {
   notice.value = ''
 
   try {
-    const res = await deleteRepoDocs(target.owner, target.repo)
+    const res = await deleteRepoDocs(
+      target.owner,
+      target.repo,
+      target.selectedMode,
+      target.platform
+    )
     if (res.code !== 200) {
       throw new Error(res.message || 'Delete failed')
     }
-
-    removeRepoFromHistory(target)
+    await fetchHistory()
     const deletedCount = res.data?.deleted_paths?.length || 0
+    const failedCount = res.data?.failed_paths?.length || 0
+    const deletedTaskCount = res.data?.deleted_task_ids?.length || 0
     notice.value =
-      deletedCount > 0
-        ? '仓库文档和本地文件已删除。'
-        : '本地文件已不存在，已从列表清理。'
+      failedCount > 0
+        ? `已从列表移除；还有 ${failedCount} 个本地缓存目录暂时无法清理。`
+        : deletedCount > 0 || deletedTaskCount > 0
+          ? '本地仓库数据已删除。'
+          : '本地仓库数据已不存在，已从列表清理。'
     deleteTarget.value = null
   } catch (err) {
     console.error(err)
@@ -384,23 +676,70 @@ onMounted(() => {
   position: relative;
   background: var(--card-bg);
   border: 1px solid var(--border-color);
-  border-radius: 12px;
-  padding: 20px 24px;
+  border-radius: 14px;
+  padding: 20px 24px 20px 26px;
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
   cursor: pointer;
-  transition: all 0.2s ease;
-  box-shadow: 0 2px 8px var(--shadow-color);
+  transition:
+    transform 0.2s ease,
+    box-shadow 0.2s ease,
+    border-color 0.2s ease,
+    background 0.2s ease;
+  box-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.04),
+    0 4px 12px rgba(0, 0, 0, 0.04);
   min-height: 120px;
-  opacity: 0; /* start invisible */
+  opacity: 0;
   animation: flyIn 0.4s ease-out forwards;
+  overflow: hidden;
+}
+
+.repo-card::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 14px;
+  bottom: 14px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--accent-color, transparent);
+  opacity: 0.85;
+  transition:
+    opacity 0.2s ease,
+    top 0.2s ease,
+    bottom 0.2s ease;
+}
+
+.repo-card.status-failed {
+  --accent-color: #ef4444;
+}
+.repo-card.status-canceled {
+  --accent-color: #f59e0b;
+}
+.repo-card.status-running,
+.repo-card.status-queued,
+.repo-card.status-canceling {
+  --accent-color: #3b82f6;
+}
+.repo-card.status-succeeded,
+.repo-card.status-published {
+  --accent-color: #22c55e;
 }
 
 .repo-card:hover {
   transform: translateY(-2px);
-  border-color: var(--border-color);
-  background: var(--hover-bg);
+  border-color: rgba(0, 0, 0, 0.1);
+  box-shadow:
+    0 2px 4px rgba(0, 0, 0, 0.04),
+    0 12px 24px rgba(0, 0, 0, 0.08);
+}
+
+.repo-card:hover::before {
+  top: 8px;
+  bottom: 8px;
+  opacity: 1;
 }
 
 .add-repo-card {
@@ -411,6 +750,10 @@ onMounted(() => {
     rgba(59, 130, 246, 0.1) 100%
   );
   border-color: rgba(99, 102, 241, 0.3);
+}
+
+.add-repo-card::before {
+  display: none;
 }
 
 .add-repo-card:hover {
@@ -434,16 +777,112 @@ onMounted(() => {
   min-height: 100%;
 }
 
+.repo-title-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
 .repo-name {
   font-size: 15px;
   margin: 0;
   padding: 0;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   line-height: 1.4;
   font-weight: 600;
   color: var(--text-color);
+  letter-spacing: -0.01em;
+}
+
+.repo-owner {
+  color: var(--subtitle-color);
+  font-weight: 500;
+}
+
+.repo-sep {
+  color: var(--subtitle-color);
+  opacity: 0.5;
+  margin: 0 6px;
+  font-weight: 400;
+}
+
+.repo-repo {
+  color: var(--title-color);
+  font-weight: 650;
+}
+
+.history-status {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  padding: 3px 10px 3px 8px;
+  font-size: 11px;
+  line-height: 1.2;
+  color: var(--subtitle-color);
+  background: rgba(0, 0, 0, 0.04);
+  text-transform: capitalize;
+  font-weight: 500;
+}
+
+.status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.5);
+  flex-shrink: 0;
+}
+
+.history-status.running,
+.history-status.queued,
+.history-status.canceling {
+  color: #2563eb;
+  background: rgba(37, 99, 235, 0.1);
+  border-color: rgba(37, 99, 235, 0.18);
+}
+
+.history-status.running .status-dot,
+.history-status.queued .status-dot,
+.history-status.canceling .status-dot {
+  animation: pulseDot 1.4s ease-in-out infinite;
+}
+
+.history-status.failed {
+  color: #dc2626;
+  background: rgba(220, 38, 38, 0.1);
+  border-color: rgba(220, 38, 38, 0.18);
+}
+
+.history-status.canceled {
+  color: #b45309;
+  background: rgba(180, 83, 9, 0.1);
+  border-color: rgba(180, 83, 9, 0.18);
+}
+
+.history-status.succeeded,
+.history-status.published {
+  color: #15803d;
+  background: rgba(21, 128, 61, 0.1);
+  border-color: rgba(21, 128, 61, 0.18);
+}
+
+@keyframes pulseDot {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.55;
+    transform: scale(0.85);
+  }
 }
 
 .repo-footer {
@@ -491,6 +930,22 @@ onMounted(() => {
   opacity: 0.9;
 }
 
+.card-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex-shrink: 0;
+  align-self: stretch;
+  align-items: center;
+}
+
+.action-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  align-items: center;
+}
+
 .enter-btn {
   width: 32px;
   height: 32px;
@@ -503,17 +958,29 @@ onMounted(() => {
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  color: var(--text-color);
+  color: var(--secondary-text);
   transition: all 0.2s ease;
   margin-top: 0;
+  font-size: 12px;
+}
+
+.enter-btn:hover:not(:disabled) {
+  color: var(--text-color);
+  border-color: rgba(0, 0, 0, 0.18);
+  background: var(--card-bg);
+  transform: translateY(-1px);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.06);
+}
+
+.enter-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.65;
 }
 
 .delete-btn {
-  position: absolute;
-  right: 20px;
-  bottom: 18px;
   width: 28px;
   height: 28px;
+  margin-top: auto;
   border-radius: 50%;
   border: 1px solid var(--border-color);
   background: transparent;

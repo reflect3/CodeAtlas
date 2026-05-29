@@ -41,6 +41,9 @@ class MoeAgent:
         self,
         owner: str = None,
         repo_name: str = None,
+        platform: str = None,
+        repo_identifier: str = None,
+        repo_path: str = None,
         wiki_path: str = None,
         ratios: Dict[str, float] = None,
     ):
@@ -55,14 +58,19 @@ class MoeAgent:
         """
         self.repo_name = repo_name
         self.owner = owner
+        self.platform = platform or CONFIG.GIT_PLATFORM or "github"
         self.llm = CONFIG.get_llm()
         self.ratios = ratios or self.DEFAULT_RATIOS.copy()
 
         # Create unified repo identifier using owner_repo_name format
-        self.repo_identifier = f"{owner}_{repo_name}"
+        self.repo_identifier = repo_identifier or f"{owner}_{repo_name}"
 
         # Setup paths using repo_identifier
-        self.repo_path = Path(f".repos/{self.repo_identifier}").absolute()
+        self.repo_path = (
+            Path(repo_path).absolute()
+            if repo_path
+            else Path(f".repos/{self.repo_identifier}").absolute()
+        )
         if wiki_path:
             self.wiki_path = Path(wiki_path).absolute()
         else:
@@ -86,12 +94,15 @@ class MoeAgent:
             owner=self.owner,
             repo_name=self.repo_name,
             llm=self.llm,
+            repo_identifier=self.repo_identifier,
+            repo_root=str(self.repo_path),
             wiki_base_path=str(self.wiki_path),
         )
         self.macro_doc_agent = MacroDocAgent(
             owner=self.owner,
             repo_name=self.repo_name,
             llm=self.llm,
+            repo_identifier=self.repo_identifier,
             wiki_base_path=str(self.wiki_path),
         )
 
@@ -132,6 +143,8 @@ class MoeAgent:
         max_workers: int = 5,
         allow_incremental: bool = True,
         mode: str = "fast",
+        incremental_baseline_sha: Optional[str] = None,
+        incremental_head_sha: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Execute the complete documentation generation pipeline.
 
@@ -149,8 +162,13 @@ class MoeAgent:
             incremental_agent = IncrementalUpdateAgent(
                 owner=self.owner,
                 repo_name=self.repo_name,
+                platform=self.platform,
                 llm=self.llm,
+                repo_identifier=self.repo_identifier,
+                repo_path=str(self.repo_path),
                 wiki_path=str(self.wiki_path),
+                baseline_sha_override=incremental_baseline_sha,
+                head_sha_override=incremental_head_sha,
             )
 
             can_update, info = incremental_agent.can_update_incrementally()
@@ -172,6 +190,8 @@ class MoeAgent:
         allow_incremental: bool = True,
         progress_callback=None,
         mode: str = "fast",
+        incremental_baseline_sha: Optional[str] = None,
+        incremental_head_sha: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Execute documentation generation pipeline with streaming progress updates.
 
@@ -200,8 +220,13 @@ class MoeAgent:
             incremental_agent = IncrementalUpdateAgent(
                 owner=self.owner,
                 repo_name=self.repo_name,
+                platform=self.platform,
                 llm=self.llm,
+                repo_identifier=self.repo_identifier,
+                repo_path=str(self.repo_path),
                 wiki_path=str(self.wiki_path),
+                baseline_sha_override=incremental_baseline_sha,
+                head_sha_override=incremental_head_sha,
             )
 
             can_update, info = incremental_agent.can_update_incrementally()
@@ -249,7 +274,7 @@ class MoeAgent:
         if not self.repo_path.exists():
             print(f"Cloning repository {self.owner}/{self.repo_name}...")
             clone_repo(
-                platform=CONFIG.GIT_PLATFORM if CONFIG.GIT_PLATFORM else "github",
+                platform=self.platform,
                 owner=self.owner,
                 repo=self.repo_name,
                 dest=str(self.repo_path),

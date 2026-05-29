@@ -25,6 +25,8 @@ class ModuleDocAgent(BaseAgent):
         owner: str,
         repo_name: str,
         llm=None,
+        repo_identifier: str = None,
+        repo_root: str = None,
         wiki_base_path: str = None,
     ):
         """Initialize the ModuleDocAgent.
@@ -40,8 +42,12 @@ class ModuleDocAgent(BaseAgent):
         self.llm = llm if llm else CONFIG.get_llm()
 
         # Derive paths from owner and repo_name
-        self.repo_identifier = f"{owner}_{repo_name}"
-        self.repo_root = Path(f".repos/{self.repo_identifier}").absolute()
+        self.repo_identifier = repo_identifier or f"{owner}_{repo_name}"
+        self.repo_root = (
+            Path(repo_root).absolute()
+            if repo_root
+            else Path(f".repos/{self.repo_identifier}").absolute()
+        )
 
         # Set up wiki and cache paths
         if wiki_base_path:
