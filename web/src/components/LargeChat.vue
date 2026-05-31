@@ -479,6 +479,7 @@ const streamRagAnswer = async (
   activeStreamingConversationId.value = capturedConversationId
   currentNode.value = null
   emit('streaming', true)
+  let streamHadError = false
 
   try {
     const sessionId = findConversation(capturedConversationId)?.sessionId
@@ -519,6 +520,16 @@ const streamRagAnswer = async (
 
           if (node) currentNode.value = String(node)
 
+          if (errorMessage) {
+            streamHadError = true
+            updateCapturedConversation(capturedConversationId, (conversation) =>
+              markAssistantErrored(conversation, capturedAssistantMessageId, errorMessage)
+            )
+            persistNow(capturedStorageKey)
+            void scrollToBottom()
+            return
+          }
+
           if (delta || thinkingDelta) {
             updateCapturedConversation(capturedConversationId, (conversation) =>
               updateAssistantMessage(conversation, {
@@ -556,12 +567,6 @@ const streamRagAnswer = async (
               snapshotWithTouchedConversation(capturedConversationId)
             )
             void scrollToBottom()
-          } else if (errorMessage) {
-            updateCapturedConversation(capturedConversationId, (conversation) =>
-              markAssistantErrored(conversation, capturedAssistantMessageId, errorMessage)
-            )
-            persistNow(capturedStorageKey)
-            void scrollToBottom()
           } else if ((sources && sources.length > 0) || (references && references.length > 0)) {
             updateCapturedConversation(capturedConversationId, (conversation) =>
               updateAssistantMessage(conversation, {
@@ -577,6 +582,7 @@ const streamRagAnswer = async (
             )
           }
         } catch (error) {
+          streamHadError = true
           updateCapturedConversation(capturedConversationId, (conversation) =>
             markAssistantErrored(
               conversation,
@@ -592,6 +598,7 @@ const streamRagAnswer = async (
     )
 
     if (
+      !streamHadError &&
       streamCanApply(
         capturedStorageKey,
         capturedConversationId,
