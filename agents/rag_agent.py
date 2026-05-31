@@ -11,7 +11,6 @@ from textwrap import dedent
 
 from langchain_chroma import Chroma
 from langchain_core.documents import Document
-from langchain_community.document_loaders import DirectoryLoader, TextLoader
 from langchain_core.messages import BaseMessage, HumanMessage, AIMessage, SystemMessage
 from langgraph.graph.message import add_messages
 from langgraph.checkpoint.memory import InMemorySaver
@@ -78,6 +77,12 @@ class RAGAgent:
         "thinking",
     )
     SOURCE_SEARCH_REWRITE_MAX_TERMS = 12
+    WIKI_CHUNK_STRATEGY_VERSION = "wiki-parent-child-v1"
+    WIKI_PARENT_MAX_CHARS = 6000
+    WIKI_CHILD_MAX_CHARS = 1200
+    WIKI_CHILD_OVERLAP_CHARS = 160
+    WIKI_MAX_PARENT_CONTEXT_CHARS = 18000
+    WIKI_FAST_NEIGHBOR_PARENT_MAX_CHARS = 800
 
     def __init__(
         self,
@@ -123,6 +128,8 @@ class RAGAgent:
         self.memory = InMemorySaver()
         self.vectorstores = {}
         self.repo_wiki_meta: Dict[str, Dict[str, Any]] = {}
+        self.repo_parent_stores: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        self.repo_parent_orders: Dict[str, List[str]] = {}
         self.source_searcher = SourceCodeSearcher()
 
         # RRF and reranking settings
@@ -148,6 +155,31 @@ class RAGAgent:
             :16
         ]
 
+    @classmethod
+    def _wiki_chunk_strategy_config(cls) -> Dict[str, Any]:
+        return {
+            "version": cls.WIKI_CHUNK_STRATEGY_VERSION,
+            "parent_max_chars": cls.WIKI_PARENT_MAX_CHARS,
+            "child_max_chars": cls.WIKI_CHILD_MAX_CHARS,
+            "child_overlap_chars": cls.WIKI_CHILD_OVERLAP_CHARS,
+            "split_by_markdown_headings": True,
+            "fallback_recursive": True,
+        }
+
+    @classmethod
+    def effective_wiki_fingerprint(cls, wiki_fingerprint: str) -> str:
+        """Include chunking strategy in the persisted RAG index identity."""
+        import hashlib
+
+        payload = {
+            "wiki_fingerprint": wiki_fingerprint or "legacy",
+            "chunk_strategy": cls._wiki_chunk_strategy_config(),
+        }
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode(
+            "utf-8"
+        )
+        return hashlib.sha256(encoded).hexdigest()
+
     def _get_vectorstore_persist_directory(
         self,
         repo_dir: str,
@@ -163,6 +195,293 @@ class RAGAgent:
             self._embedding_model_hash(),
             wiki_fingerprint,
         )
+
+    def _get_parent_store_path(
+        self, repo_dir: str, doc_mode: str, wiki_fingerprint: str
+    ) -> str:
+        return os.path.join(
+            self._get_vectorstore_persist_directory(
+                repo_dir, doc_mode, wiki_fingerprint
+            ),
+            "parents.json",
+        )
+
+    @classmethod
+    def _stable_chunk_id(cls, *parts: Any) -> str:
+        import hashlib
+
+        encoded = json.dumps(parts, ensure_ascii=False, separators=(",", ":")).encode(
+            "utf-8"
+        )
+        return hashlib.sha256(encoded).hexdigest()[:24]
+
+    @staticmethod
+    def _heading_title(line: str) -> str:
+        title = re.sub(r"^#{1,6}\s+", "", line.strip())
+        title = re.sub(r"\s+#+\s*$", "", title).strip()
+        return title
+
+    @classmethod
+    def _markdown_sections(cls, text: str) -> List[Dict[str, Any]]:
+        heading_pattern = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
+        headings: List[Dict[str, Any]] = []
+        stack: List[Tuple[int, str]] = []
+        in_fence = False
+        offset = 0
+
+        for line in text.splitlines(keepends=True):
+            stripped = line.strip()
+            if stripped.startswith("```") or stripped.startswith("~~~"):
+                in_fence = not in_fence
+            if not in_fence:
+                match = heading_pattern.match(line.rstrip("\r\n"))
+                if match:
+                    level = len(match.group(1))
+                    title = cls._heading_title(line)
+                    stack = [(lvl, name) for lvl, name in stack if lvl < level]
+                    stack.append((level, title))
+                    headings.append(
+                        {
+                            "start": offset,
+                            "level": level,
+                            "heading_path": " > ".join(name for _, name in stack),
+                        }
+                    )
+            offset += len(line)
+
+        if not headings:
+            return [
+                {
+                    "start": 0,
+                    "end": len(text),
+                    "heading_level": 0,
+                    "heading_path": "",
+                }
+            ]
+
+        sections: List[Dict[str, Any]] = []
+        if headings[0]["start"] > 0 and text[: headings[0]["start"]].strip():
+            sections.append(
+                {
+                    "start": 0,
+                    "end": headings[0]["start"],
+                    "heading_level": 0,
+                    "heading_path": "",
+                }
+            )
+        for index, heading in enumerate(headings):
+            end = (
+                headings[index + 1]["start"] if index + 1 < len(headings) else len(text)
+            )
+            sections.append(
+                {
+                    "start": heading["start"],
+                    "end": end,
+                    "heading_level": heading["level"],
+                    "heading_path": heading["heading_path"],
+                }
+            )
+        return [
+            section
+            for section in sections
+            if text[section["start"] : section["end"]].strip()
+        ]
+
+    @staticmethod
+    def _find_split_end(text: str, start: int, max_chars: int) -> int:
+        hard_end = min(len(text), start + max_chars)
+        if hard_end >= len(text):
+            return len(text)
+        window = text[start:hard_end]
+        min_size = max(1, int(max_chars * 0.5))
+        for separator in ("\n\n", "\n", ". ", " "):
+            pos = window.rfind(separator)
+            if pos >= min_size:
+                return start + pos + len(separator)
+        return hard_end
+
+    @staticmethod
+    def _trim_text_range(text: str, start: int, end: int) -> Tuple[int, int]:
+        while start < end and text[start].isspace():
+            start += 1
+        while end > start and text[end - 1].isspace():
+            end -= 1
+        return start, end
+
+    @classmethod
+    def _split_text_ranges(
+        cls, text: str, max_chars: int, overlap_chars: int = 0
+    ) -> List[Tuple[int, int]]:
+        if len(text) <= max_chars:
+            return [(0, len(text))]
+
+        ranges: List[Tuple[int, int]] = []
+        start = 0
+        while start < len(text):
+            end = cls._find_split_end(text, start, max_chars)
+            if end <= start:
+                end = min(len(text), start + max_chars)
+            ranges.append((start, end))
+            if end >= len(text):
+                break
+            next_start = max(start + 1, end - overlap_chars)
+            while next_start < len(text) and text[next_start].isspace():
+                next_start += 1
+            start = next_start
+        return ranges
+
+    @classmethod
+    def _build_wiki_chunk_documents(
+        cls, docs: List[Document]
+    ) -> Tuple[List[Document], List[Dict[str, Any]]]:
+        child_docs: List[Document] = []
+        parents: List[Dict[str, Any]] = []
+
+        for doc in docs:
+            text = doc.page_content or ""
+            metadata = getattr(doc, "metadata", {}) or {}
+            source_path = cls._normalize_source_path(
+                str(metadata.get("source_path") or metadata.get("source") or "")
+            )
+            parent_index = 0
+
+            for section in cls._markdown_sections(text):
+                section_text = text[section["start"] : section["end"]]
+                section_ranges = cls._split_text_ranges(
+                    section_text, cls.WIKI_PARENT_MAX_CHARS
+                )
+                for local_start, local_end in section_ranges:
+                    parent_start = section["start"] + local_start
+                    parent_end = section["start"] + local_end
+                    parent_start, parent_end = cls._trim_text_range(
+                        text, parent_start, parent_end
+                    )
+                    parent_text = text[parent_start:parent_end]
+                    if not parent_text:
+                        continue
+
+                    heading_path = str(section.get("heading_path") or "")
+                    parent_id = cls._stable_chunk_id(
+                        cls.WIKI_CHUNK_STRATEGY_VERSION,
+                        source_path,
+                        heading_path,
+                        parent_index,
+                        parent_text,
+                    )
+                    parent = {
+                        "parent_id": parent_id,
+                        "source_path": source_path,
+                        "source_url": str(metadata.get("source_url") or ""),
+                        "source_title": str(metadata.get("source_title") or ""),
+                        "doc_mode": str(metadata.get("doc_mode") or "legacy"),
+                        "heading_path": heading_path,
+                        "heading_level": int(section.get("heading_level") or 0),
+                        "parent_index": parent_index,
+                        "parent_start": parent_start,
+                        "parent_end": parent_end,
+                        "text": parent_text,
+                        "child_ids": [],
+                        "chunk_strategy_version": cls.WIKI_CHUNK_STRATEGY_VERSION,
+                    }
+
+                    child_ranges = cls._split_text_ranges(
+                        parent_text,
+                        cls.WIKI_CHILD_MAX_CHARS,
+                        cls.WIKI_CHILD_OVERLAP_CHARS,
+                    )
+                    for child_index, (child_start, child_end) in enumerate(
+                        child_ranges
+                    ):
+                        child_start, child_end = cls._trim_text_range(
+                            parent_text, child_start, child_end
+                        )
+                        child_text = parent_text[child_start:child_end]
+                        if not child_text:
+                            continue
+                        chunk_start = parent_start + child_start
+                        chunk_end = parent_start + child_end
+                        chunk_id = cls._stable_chunk_id(
+                            parent_id, child_index, child_text
+                        )
+                        parent["child_ids"].append(chunk_id)
+                        child_docs.append(
+                            Document(
+                                page_content=child_text,
+                                metadata={
+                                    "chunk_id": chunk_id,
+                                    "parent_id": parent_id,
+                                    "source": source_path,
+                                    "source_path": source_path,
+                                    "source_url": parent["source_url"],
+                                    "source_title": parent["source_title"],
+                                    "doc_mode": parent["doc_mode"],
+                                    "heading_path": heading_path,
+                                    "heading_level": parent["heading_level"],
+                                    "parent_index": parent_index,
+                                    "child_index": child_index,
+                                    "chunk_start": chunk_start,
+                                    "chunk_end": chunk_end,
+                                    "chunk_strategy_version": cls.WIKI_CHUNK_STRATEGY_VERSION,
+                                },
+                            )
+                        )
+                    parents.append(parent)
+                    parent_index += 1
+
+        return child_docs, parents
+
+    @staticmethod
+    def _write_parent_store(path: str, parents: List[Dict[str, Any]]) -> None:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        payload = {
+            "chunk_strategy_version": RAGAgent.WIKI_CHUNK_STRATEGY_VERSION,
+            "parents": parents,
+        }
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+
+    @staticmethod
+    def _load_parent_store(path: str) -> Tuple[Dict[str, Dict[str, Any]], List[str]]:
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                payload = json.load(fh)
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RAGAgentError(
+                "INDEX_UNAVAILABLE",
+                "Wiki parent chunk store is missing or unreadable.",
+            ) from exc
+
+        if (
+            payload.get("chunk_strategy_version")
+            != RAGAgent.WIKI_CHUNK_STRATEGY_VERSION
+        ):
+            raise RAGAgentError(
+                "INDEX_UNAVAILABLE",
+                "Wiki parent chunk store was built with an incompatible strategy.",
+            )
+        parents = payload.get("parents")
+        if not isinstance(parents, list):
+            raise RAGAgentError(
+                "INDEX_UNAVAILABLE",
+                "Wiki parent chunk store has an invalid format.",
+            )
+
+        parent_store: Dict[str, Dict[str, Any]] = {}
+        order: List[str] = []
+        for parent in parents:
+            if not isinstance(parent, dict):
+                continue
+            parent_id = str(parent.get("parent_id") or "")
+            if not parent_id or not parent.get("text"):
+                continue
+            parent_store[parent_id] = parent
+            order.append(parent_id)
+        if not parent_store:
+            raise RAGAgentError(
+                "INDEX_UNAVAILABLE",
+                "Wiki parent chunk store contains no usable parents.",
+            )
+        return parent_store, order
 
     @staticmethod
     def _extract_sources_from_docs(docs: List[Document]) -> List[str]:
@@ -557,10 +876,11 @@ class RAGAgent:
                 ],
             }
 
-        # Build context from ALL accumulated documents for judgment
-        # Sort by score to prioritize high-quality docs in context
-        sorted_docs = sorted(accumulated_docs, key=lambda x: x[1], reverse=True)
-        context = "\n".join([doc.page_content for doc, _, _ in sorted_docs])
+        # Judge against the same parent-backed context used for generation.
+        selected_docs = self._select_final_documents(
+            original_question, accumulated_docs, state.get("repo_dir", "")
+        )
+        context = self._build_context_from_docs(selected_docs)
 
         prompt = self._create_judge_prompt(original_question, context)
         judgment = self._invoke_llm(prompt)
@@ -609,6 +929,11 @@ class RAGAgent:
 
         # Scale k based on retrieval round: k, 2k, 3k, ...
         current_k = self.retrieval_k * (retrieval_count + 1)
+        if self.mode == "fast" and repo_dir in self.repo_parent_stores:
+            # Child chunks are retrieval candidates, but generation consumes
+            # unique parents. Overfetch children so duplicate parent hits do not
+            # starve the final parent context in fast mode.
+            current_k = max(current_k, self.rerank_top_n)
 
         # Get existing accumulated docs
         accumulated_docs: List[AccumulatedDoc] = list(
@@ -673,7 +998,11 @@ class RAGAgent:
         """Extract source identifier from document for deduplication."""
         metadata = getattr(doc, "metadata", {}) or {}
         return (
-            metadata.get("source_path")
+            metadata.get("chunk_id")
+            or metadata.get("parent_id")
+            or metadata.get("child_id")
+            or metadata.get("parent")
+            or metadata.get("source_path")
             or metadata.get("source")
             or metadata.get("file_path")
             or metadata.get("path")
@@ -706,7 +1035,10 @@ class RAGAgent:
 
         if self.mode == "fast":
             ranked = sorted(accumulated_docs, key=lambda x: x[1], reverse=True)
-            return [(doc, score) for doc, score, _ in ranked[: self.final_top_k]]
+            # Parent backfill can collapse many child hits into one parent. Keep
+            # the full fast candidate list so lower-ranked children can still
+            # fill the final parent set after dedupe.
+            return [(doc, score) for doc, score, _ in ranked]
 
         # Group documents by retrieval round
         rounds: Dict[int, List[Tuple[Document, float]]] = defaultdict(list)
@@ -755,17 +1087,21 @@ class RAGAgent:
             docs_with_scores: List of (Document, rrf_score) from RRF fusion
 
         Returns:
-            List of (Document, cross_encoder_score) sorted by score descending
+            CrossEncoder-ranked candidates followed by unreranked fallback
+            candidates in their original RRF order.
         """
         if not docs_with_scores:
             return []
 
         if not self.use_cross_encoder:
-            # Skip cross-encoder, just return top-N by RRF score
-            return docs_with_scores[: self.rerank_top_n]
+            # Without CrossEncoder there is no expensive rerank candidate set.
+            # Preserve all ranked children until parent backfill applies the
+            # final top-k limit after parent dedupe.
+            return docs_with_scores
 
         # Take top-N candidates for reranking (cross-encoder is expensive)
         candidates = docs_with_scores[: self.rerank_top_n]
+        fallback_candidates = docs_with_scores[self.rerank_top_n :]
 
         # Prepare query-document pairs for cross-encoder
         pairs = [(question, doc.page_content) for doc, _ in candidates]
@@ -779,18 +1115,169 @@ class RAGAgent:
 
         # Sort by cross-encoder score (descending)
         result.sort(key=lambda x: x[1], reverse=True)
+        # Parent backfill can collapse multiple high-scoring child chunks into
+        # one parent. Keep lower RRF-ranked children as bounded fallback context
+        # without paying CrossEncoder cost for the full candidate list.
+        result.extend(fallback_candidates)
 
         return result
 
+    def _parent_to_document(
+        self,
+        parent: Dict[str, Any],
+        *,
+        selected_child_id: str = "",
+        expanded_from_parent_id: str = "",
+    ) -> Document:
+        metadata = {
+            key: value
+            for key, value in parent.items()
+            if key not in {"text", "child_ids"}
+        }
+        metadata["source"] = parent.get("source_path", "")
+        if selected_child_id:
+            metadata["chunk_id"] = selected_child_id
+        if expanded_from_parent_id:
+            metadata["expanded_from_parent_id"] = expanded_from_parent_id
+        return Document(page_content=str(parent.get("text") or ""), metadata=metadata)
+
+    def _neighbor_parent_ids(
+        self, repo_dir: str, parent: Dict[str, Any]
+    ) -> Tuple[str, str]:
+        parent_store = self.repo_parent_stores.get(repo_dir) or {}
+        source_path = parent.get("source_path")
+        try:
+            parent_index = int(parent.get("parent_index"))
+        except (TypeError, ValueError):
+            return "", ""
+
+        previous_id = ""
+        next_id = ""
+        for candidate_id, candidate in parent_store.items():
+            if candidate.get("source_path") != source_path:
+                continue
+            try:
+                candidate_index = int(candidate.get("parent_index"))
+            except (TypeError, ValueError):
+                continue
+            if candidate_index == parent_index - 1:
+                previous_id = candidate_id
+            elif candidate_index == parent_index + 1:
+                next_id = candidate_id
+
+        return previous_id, next_id
+
+    @staticmethod
+    def _log_parent_context_budget_skip(
+        parent: Dict[str, Any], parent_chars: int, total_chars: int, budget: int
+    ) -> None:
+        logger.info(
+            "rag_parent_context_budget_skip parent_id=%s source_path=%s "
+            "parent_index=%s parent_chars=%s total_chars=%s budget=%s",
+            parent.get("parent_id", ""),
+            parent.get("source_path", ""),
+            parent.get("parent_index", ""),
+            parent_chars,
+            total_chars,
+            budget,
+        )
+
+    def _backfill_parent_documents(
+        self, repo_dir: str, docs_with_scores: List[Tuple[Document, float]]
+    ) -> List[Document]:
+        parent_store = self.repo_parent_stores.get(repo_dir) or {}
+        if not parent_store:
+            return [doc for doc, _ in docs_with_scores[: self.final_top_k]]
+
+        selected: List[Document] = []
+        seen_parent_ids = set()
+        total_chars = 0
+
+        for child_doc, _score in docs_with_scores:
+            child_metadata = getattr(child_doc, "metadata", {}) or {}
+            parent_id = str(child_metadata.get("parent_id") or "")
+            parent = parent_store.get(parent_id)
+            if not parent or parent_id in seen_parent_ids:
+                continue
+
+            parent_doc = self._parent_to_document(
+                parent, selected_child_id=str(child_metadata.get("chunk_id") or "")
+            )
+            parent_chars = len(parent_doc.page_content)
+            if total_chars + parent_chars > self.WIKI_MAX_PARENT_CONTEXT_CHARS:
+                self._log_parent_context_budget_skip(
+                    parent,
+                    parent_chars,
+                    total_chars,
+                    self.WIKI_MAX_PARENT_CONTEXT_CHARS,
+                )
+                continue
+            selected.append(parent_doc)
+            seen_parent_ids.add(parent_id)
+            total_chars += parent_chars
+            if len(selected) >= self.final_top_k:
+                break
+
+        if not selected:
+            return selected
+
+        expanded: List[Document] = []
+        for parent_doc in list(selected):
+            parent_id = str(parent_doc.metadata.get("parent_id") or "")
+            parent = parent_store.get(parent_id)
+            if not parent:
+                continue
+
+            neighbor_ids = [
+                neighbor_id
+                for neighbor_id in self._neighbor_parent_ids(repo_dir, parent)
+                if neighbor_id
+            ]
+            if self.mode == "fast":
+                if (
+                    len(str(parent.get("text") or ""))
+                    >= self.WIKI_FAST_NEIGHBOR_PARENT_MAX_CHARS
+                ):
+                    continue
+                neighbor_ids = neighbor_ids[:1]
+            elif self.mode not in {"smart", "cite"}:
+                continue
+
+            for neighbor_id in neighbor_ids:
+                if neighbor_id in seen_parent_ids:
+                    continue
+                neighbor = parent_store.get(neighbor_id)
+                if not neighbor:
+                    continue
+                neighbor_doc = self._parent_to_document(
+                    neighbor, expanded_from_parent_id=parent_id
+                )
+                neighbor_chars = len(neighbor_doc.page_content)
+                if total_chars + neighbor_chars > self.WIKI_MAX_PARENT_CONTEXT_CHARS:
+                    self._log_parent_context_budget_skip(
+                        neighbor,
+                        neighbor_chars,
+                        total_chars,
+                        self.WIKI_MAX_PARENT_CONTEXT_CHARS,
+                    )
+                    continue
+                expanded.append(neighbor_doc)
+                seen_parent_ids.add(neighbor_id)
+                total_chars += neighbor_chars
+        return selected + expanded
+
     def _select_final_documents(
-        self, question: str, accumulated_docs: List[AccumulatedDoc]
+        self,
+        question: str,
+        accumulated_docs: List[AccumulatedDoc],
+        repo_dir: str = "",
     ) -> List[Document]:
         """Select final documents for answer generation.
 
         Pipeline:
         1. RRF fusion to merge multi-round results
         2. Cross-Encoder reranking for fine-grained relevance
-        3. Truncate to final_top_k
+        3. Map child hits to parent context and apply final_top_k after parent dedupe
 
         Args:
             question: The user's original question
@@ -804,9 +1291,7 @@ class RAGAgent:
 
         rrf_results = self._rrf_fusion(accumulated_docs)
         reranked_results = self._rerank_with_cross_encoder(question, rrf_results)
-        final_docs = [doc for doc, _ in reranked_results[: self.final_top_k]]
-
-        return final_docs
+        return self._backfill_parent_documents(repo_dir, reranked_results)
 
     def _source_search_node(self, state: RAGState) -> RAGState:
         original_question = state.get("original_question", state["question"])
@@ -982,18 +1467,28 @@ class RAGAgent:
         return " ".join(part.strip() for part in parts if part and part.strip())
 
     def _build_context_from_docs(self, docs: List[Document]) -> str:
-        if self.mode != "cite":
-            return "\n".join([doc.page_content for doc in docs])
-
         sections = []
+        reference_by_path = {
+            ref.path: ref.id for ref in self._extract_references_from_docs(docs)
+        }
         for index, doc in enumerate(docs, start=1):
             metadata = getattr(doc, "metadata", {}) or {}
-            label = f"S{index}"
-            title = metadata.get("source_title") or metadata.get("source_path") or label
-            path = metadata.get("source_path") or metadata.get("source") or ""
-            sections.append(
-                f"[{label}] {title}\nSource path: {path}\n{doc.page_content}"
-            )
+            path = str(metadata.get("source_path") or metadata.get("source") or "")
+            heading_path = str(metadata.get("heading_path") or "")
+            title = metadata.get("source_title") or path or f"document-{index}"
+            label = reference_by_path.get(path, f"S{index}")
+            header_lines = []
+            if self.mode == "cite":
+                header_lines.append(f"[{label}] {title}")
+            else:
+                header_lines.append(str(title))
+            if path:
+                header_lines.append(f"Source path: {path}")
+            if heading_path:
+                header_lines.append(f"Section: {heading_path}")
+            if metadata.get("expanded_from_parent_id"):
+                header_lines.append("Context expansion: neighboring parent window")
+            sections.append("\n".join(header_lines + [doc.page_content]))
         return "\n\n".join(sections)
 
     @staticmethod
@@ -1139,7 +1634,9 @@ class RAGAgent:
         history = self._get_history(state)
 
         # Select final documents using RRF + Cross-Encoder pipeline
-        final_docs = self._select_final_documents(original_question, accumulated_docs)
+        final_docs = self._select_final_documents(
+            original_question, accumulated_docs, state.get("repo_dir", "")
+        )
 
         references = self._extract_references_from_docs(final_docs)
         context = self._with_source_search_context(
@@ -1372,45 +1869,39 @@ class RAGAgent:
             if item.get("path")
         }
 
-        repo_docs = []
+        repo_docs: List[Document] = []
         skipped_empty_docs = 0
-        loader = DirectoryLoader(
-            wiki_path,
-            glob="**/*.md",
-            loader_cls=TextLoader,
-            loader_kwargs={"encoding": "utf-8", "autodetect_encoding": True},
-            show_progress=False,
-        )
-        docs = loader.load()
-        for doc in docs:
-            if not (doc.page_content or "").strip():
-                skipped_empty_docs += 1
+        wiki_abs = os.path.abspath(wiki_path)
+        for item in sorted(
+            source_files,
+            key=lambda source_file: str(source_file.get("path") or ""),
+        ):
+            rel_source = self._normalize_source_path(str(item.get("path") or ""))
+            abs_source = os.path.abspath(
+                str(item.get("abs_path") or os.path.join(wiki_path, rel_source))
+            )
+            try:
+                if os.path.commonpath([wiki_abs, abs_source]) != wiki_abs:
+                    continue
+            except ValueError:
                 continue
-
-            original_source = doc.metadata.get("source")
-            abs_source = os.path.abspath(original_source) if original_source else ""
-            rel_source = ""
-            if original_source:
-                rel_source = self._normalize_source_path(
-                    os.path.relpath(original_source, wiki_path)
-                )
             source_info = source_by_abs.get(abs_source) or source_by_rel.get(rel_source)
             if not source_info:
                 source_info = {
                     "path": rel_source,
                     "abs_path": abs_source,
                     "url": f"{wiki_url.rstrip('/')}/{rel_source}" if wiki_url else "",
-                    "title": self._source_title_from_content(
-                        rel_source, doc.page_content
-                    ),
+                    "title": "",
                     "doc_mode": doc_mode,
                 }
 
             source_path = self._normalize_source_path(
                 str(source_info.get("path") or rel_source)
             )
+            source_parts = set(source_path.split("/"))
             if (
                 not source_path
+                or any(part.startswith(".") for part in source_parts)
                 or ".staging/" in source_path
                 or ".backup/" in source_path
             ):
@@ -1418,44 +1909,73 @@ class RAGAgent:
             if os.path.basename(source_path) == ".codeatlas_wiki.json":
                 continue
 
-            doc.metadata["absolute_source"] = str(
-                source_info.get("abs_path") or abs_source
+            try:
+                with open(abs_source, "r", encoding="utf-8") as fh:
+                    content = fh.read()
+            except OSError:
+                continue
+            if not content.strip():
+                skipped_empty_docs += 1
+                continue
+
+            repo_docs.append(
+                Document(
+                    page_content=content,
+                    metadata={
+                        "absolute_source": str(
+                            source_info.get("abs_path") or abs_source
+                        ),
+                        "source": source_path,
+                        "source_path": source_path,
+                        "source_url": str(source_info.get("url") or ""),
+                        "source_title": str(
+                            source_info.get("title")
+                            or self._source_title_from_content(source_path, content)
+                        ),
+                        "doc_mode": str(source_info.get("doc_mode") or doc_mode),
+                    },
+                )
             )
-            doc.metadata["source"] = source_path
-            doc.metadata["source_path"] = source_path
-            doc.metadata["source_url"] = str(source_info.get("url") or "")
-            doc.metadata["source_title"] = str(
-                source_info.get("title")
-                or self._source_title_from_content(source_path, doc.page_content)
-            )
-            doc.metadata["doc_mode"] = str(source_info.get("doc_mode") or doc_mode)
-            repo_docs.append(doc)
 
         if not repo_docs:
             return vectorstores
 
+        child_docs, parent_entries = self._build_wiki_chunk_documents(repo_docs)
+        if not child_docs or not parent_entries:
+            return vectorstores
+
+        persist_directory = self._get_vectorstore_persist_directory(
+            repo_dir, doc_mode, wiki_fingerprint
+        )
+        parent_store_path = self._get_parent_store_path(
+            repo_dir, doc_mode, wiki_fingerprint
+        )
         vectorstore = Chroma(
             collection_name=repo_dir,
             embedding_function=create_embeddings(self.embeddings_model_name),
-            persist_directory=self._get_vectorstore_persist_directory(
-                repo_dir, doc_mode, wiki_fingerprint
-            ),
+            persist_directory=persist_directory,
         )
 
         if not vectorstore.get()["ids"]:
-            print(f"Indexing documents for: {repo_dir} from {wiki_path}")
+            print(f"Indexing wiki chunks for: {repo_dir} from {wiki_path}")
             if skipped_empty_docs:
                 print(f"Skipped {skipped_empty_docs} empty wiki documents")
-            vectorstore.add_documents(repo_docs)
+            self._write_parent_store(parent_store_path, parent_entries)
+            vectorstore.add_documents(child_docs)
         else:
             print(f"Using existing vectorstore for: {repo_dir}")
 
+        parent_store, parent_order = self._load_parent_store(parent_store_path)
+
         vectorstores[repo_dir] = vectorstore
+        self.repo_parent_stores[repo_dir] = parent_store
+        self.repo_parent_orders[repo_dir] = parent_order
         self.repo_wiki_meta[repo_dir] = {
             "wiki_path": wiki_path,
             "wiki_url": wiki_url,
             "doc_mode": doc_mode,
             "wiki_fingerprint": wiki_fingerprint,
+            "chunk_strategy_version": self.WIKI_CHUNK_STRATEGY_VERSION,
         }
         return vectorstores
 
@@ -1549,12 +2069,15 @@ class RAGAgent:
         doc_mode: str = "legacy",
         wiki_fingerprint: str = "legacy",
         source_files: Optional[List[Dict[str, str]]] = None,
+        wiki_fingerprint_is_effective: bool = False,
     ) -> None:
         """Initialize vectorstore for a repository.
 
         Args:
             repo_dir: Repository directory name (e.g., "owner_repo")
         """
+        if not wiki_fingerprint_is_effective:
+            wiki_fingerprint = self.effective_wiki_fingerprint(wiki_fingerprint)
         if repo_dir in self.vectorstores:
             meta = self.repo_wiki_meta.get(repo_dir) or {}
             if (
@@ -1710,7 +2233,7 @@ class RAGAgent:
         if is_repo_related:
             # RAG-based generation with context
             final_docs = self._select_final_documents(
-                original_question, accumulated_docs
+                original_question, accumulated_docs, state.get("repo_dir", "")
             )
             context = self._with_source_search_context(
                 self._build_context_from_docs(final_docs),

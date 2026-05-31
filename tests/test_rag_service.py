@@ -1,3 +1,4 @@
+import logging
 import os
 import re
 import shutil
@@ -32,6 +33,7 @@ class FakeRAGAgent:
         doc_mode="sub",
         wiki_fingerprint="",
         source_files=None,
+        wiki_fingerprint_is_effective=False,
     ):
         self.source_files = list(source_files or [])
         self.initialized.append(
@@ -41,6 +43,7 @@ class FakeRAGAgent:
                 "wiki_url": wiki_url,
                 "doc_mode": doc_mode,
                 "wiki_fingerprint": wiki_fingerprint,
+                "wiki_fingerprint_is_effective": wiki_fingerprint_is_effective,
                 "source_files": self.source_files,
             }
         )
@@ -207,6 +210,27 @@ def test_same_fingerprint_reuses_cache_and_changed_wiki_rebuilds(tmp_path):
     assert len(service._agents) == 1
 
 
+def test_wiki_fingerprint_uses_content_even_when_size_and_mtime_match(tmp_path):
+    service = make_service(tmp_path)
+    wiki_file = write_wiki_file(tmp_path, "sub", "README.md", "# Doc\nalpha\n")
+    wiki_path = str(tmp_path / ".wikis" / "sub" / "github_owner_repo")
+
+    first_fingerprint, _ = service._fingerprint_wiki(wiki_path, "sub", [])
+    original_stat = os.stat(wiki_file)
+
+    wiki_file.write_text("# Doc\nbravo\n", encoding="utf-8")
+    os.utime(
+        wiki_file,
+        ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns),
+    )
+
+    second_fingerprint, _ = service._fingerprint_wiki(wiki_path, "sub", [])
+
+    assert wiki_file.stat().st_size == original_stat.st_size
+    assert wiki_file.stat().st_mtime_ns == original_stat.st_mtime_ns
+    assert second_fingerprint != first_fingerprint
+
+
 def test_wiki_delete_evicts_cache_and_returns_not_found(tmp_path):
     service = make_service(tmp_path)
     write_wiki_file(tmp_path, "sub", "README.md", "# Doc\ncontent\n")
@@ -338,6 +362,34 @@ def test_current_repo_without_vectorstore_does_not_fallback_to_other_repo():
     assert exc_info.value.code == "INDEX_UNAVAILABLE"
 
 
+def test_fast_parent_child_retrieval_overfetches_child_candidates():
+    class FakeVectorstore:
+        def __init__(self):
+            self.calls = []
+
+        def similarity_search_with_score(self, question, k):
+            self.calls.append((question, k))
+            return []
+
+    agent = RAGAgent(mode="fast", use_cross_encoder=False)
+    vectorstore = FakeVectorstore()
+    agent.vectorstores = {"repo": vectorstore}
+    agent.repo_parent_stores = {"repo": {"p1": {"text": "parent"}}}
+
+    result = agent._retrieve_node(
+        {
+            "question": "question",
+            "repo_dir": "repo",
+            "retrieval_count": 0,
+            "accumulated_docs": [],
+            "messages": [],
+        }
+    )
+
+    assert vectorstore.calls == [("question", agent.rerank_top_n)]
+    assert result["accumulated_docs"] == []
+
+
 def test_fast_rrf_fusion_skips_cross_encoder(monkeypatch):
     agent = RAGAgent(mode="fast")
     low = Document(page_content="low", metadata={"source": "low.md"})
@@ -384,6 +436,593 @@ def test_smart_rerank_uses_cross_encoder_when_enabled(monkeypatch):
     assert selected == [low, high]
 
 
+def test_smart_cross_encoder_keeps_parent_backfill_fallback_candidates(monkeypatch):
+    class FakeCrossEncoder:
+        def __init__(self):
+            self.pairs = []
+
+        def predict(self, pairs):
+            self.pairs = pairs
+            return [0.9, 0.8, 0.7]
+
+    def parent(parent_id, index):
+        return {
+            "parent_id": parent_id,
+            "source_path": f"{parent_id}.md",
+            "source_title": parent_id,
+            "source_url": "",
+            "doc_mode": "sub",
+            "heading_path": f"Section {index}",
+            "heading_level": 2,
+            "parent_index": index,
+            "parent_start": index * 100,
+            "parent_end": index * 100 + 50,
+            "text": f"parent {parent_id}",
+            "child_ids": [f"{parent_id}-child"],
+            "chunk_strategy_version": RAGAgent.WIKI_CHUNK_STRATEGY_VERSION,
+        }
+
+    agent = RAGAgent(mode="smart")
+    agent.rerank_top_n = 3
+    agent.final_top_k = 4
+    agent.repo_parent_stores = {
+        "repo": {f"p{index}": parent(f"p{index}", index) for index in range(1, 5)}
+    }
+    agent.repo_parent_orders = {"repo": [f"p{index}" for index in range(1, 5)]}
+    fake_cross_encoder = FakeCrossEncoder()
+    monkeypatch.setattr(agent, "_get_cross_encoder", lambda: fake_cross_encoder)
+
+    accumulated_docs = [
+        (
+            Document(
+                page_content=f"duplicate child {index}",
+                metadata={"parent_id": "p1", "chunk_id": f"p1-c{index}"},
+            ),
+            1.0 - index * 0.01,
+            0,
+        )
+        for index in range(3)
+    ]
+    accumulated_docs.extend(
+        (
+            Document(
+                page_content=f"child {index}",
+                metadata={"parent_id": f"p{index}", "chunk_id": f"p{index}-child"},
+            ),
+            0.8 - index * 0.01,
+            0,
+        )
+        for index in range(2, 5)
+    )
+
+    selected = agent._select_final_documents("question", accumulated_docs, "repo")
+
+    assert fake_cross_encoder.pairs == [
+        ("question", "duplicate child 0"),
+        ("question", "duplicate child 1"),
+        ("question", "duplicate child 2"),
+    ]
+    assert [doc.metadata["parent_id"] for doc in selected] == [
+        "p1",
+        "p2",
+        "p3",
+        "p4",
+    ]
+
+
+def test_wiki_chunk_documents_preserve_parent_child_metadata(monkeypatch):
+    monkeypatch.setattr(RAGAgent, "WIKI_PARENT_MAX_CHARS", 90)
+    monkeypatch.setattr(RAGAgent, "WIKI_CHILD_MAX_CHARS", 45)
+    monkeypatch.setattr(RAGAgent, "WIKI_CHILD_OVERLAP_CHARS", 5)
+    content = "\n".join(
+        [
+            "# Overview",
+            "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda",
+            "mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega",
+            "## Details",
+            "detail text",
+        ]
+    )
+    doc = Document(
+        page_content=content,
+        metadata={
+            "source_path": "README.md",
+            "source_url": "/wikis/sub/repo/README.md",
+            "source_title": "Readme",
+            "doc_mode": "sub",
+        },
+    )
+
+    first_children, first_parents = RAGAgent._build_wiki_chunk_documents([doc])
+    second_children, second_parents = RAGAgent._build_wiki_chunk_documents([doc])
+
+    assert first_parents
+    assert first_children
+    assert [parent["parent_id"] for parent in first_parents] == [
+        parent["parent_id"] for parent in second_parents
+    ]
+    assert [child.metadata["chunk_id"] for child in first_children] == [
+        child.metadata["chunk_id"] for child in second_children
+    ]
+    assert any(parent["heading_path"] == "Overview" for parent in first_parents)
+    assert any(
+        parent["heading_path"] == "Overview > Details" for parent in first_parents
+    )
+    assert all(
+        len(child.page_content) <= RAGAgent.WIKI_CHILD_MAX_CHARS
+        for child in first_children
+    )
+    assert {
+        "chunk_id",
+        "parent_id",
+        "source_path",
+        "source_url",
+        "source_title",
+        "doc_mode",
+        "heading_path",
+        "heading_level",
+        "parent_index",
+        "child_index",
+        "chunk_start",
+        "chunk_end",
+        "chunk_strategy_version",
+    } <= set(first_children[0].metadata)
+    for parent in first_parents:
+        assert content[parent["parent_start"] : parent["parent_end"]] == parent["text"]
+    for child in first_children:
+        assert (
+            content[child.metadata["chunk_start"] : child.metadata["chunk_end"]]
+            == child.page_content
+        )
+
+
+def test_parent_store_round_trip_and_corrupt_store_fails(tmp_path):
+    path = tmp_path / "parents.json"
+    parents = [
+        {
+            "parent_id": "p1",
+            "source_path": "README.md",
+            "source_url": "",
+            "source_title": "Readme",
+            "doc_mode": "sub",
+            "heading_path": "Overview",
+            "heading_level": 1,
+            "parent_index": 0,
+            "parent_start": 0,
+            "parent_end": 10,
+            "text": "parent text",
+            "child_ids": ["c1"],
+            "chunk_strategy_version": RAGAgent.WIKI_CHUNK_STRATEGY_VERSION,
+        }
+    ]
+
+    RAGAgent._write_parent_store(str(path), parents)
+    store, order = RAGAgent._load_parent_store(str(path))
+
+    assert order == ["p1"]
+    assert store["p1"]["text"] == "parent text"
+
+    path.write_text("{bad json", encoding="utf-8")
+    with pytest.raises(RAGAgentError) as exc_info:
+        RAGAgent._load_parent_store(str(path))
+    assert exc_info.value.code == "INDEX_UNAVAILABLE"
+
+
+def test_child_hits_map_to_unique_parent_context():
+    agent = RAGAgent(mode="fast", use_cross_encoder=False)
+    agent.repo_parent_stores = {
+        "repo": {
+            "p1": {
+                "parent_id": "p1",
+                "source_path": "README.md",
+                "source_title": "Readme",
+                "source_url": "",
+                "doc_mode": "sub",
+                "heading_path": "Overview",
+                "heading_level": 1,
+                "parent_index": 0,
+                "parent_start": 0,
+                "parent_end": 11,
+                "text": "parent one",
+                "child_ids": ["c1", "c2"],
+                "chunk_strategy_version": RAGAgent.WIKI_CHUNK_STRATEGY_VERSION,
+            },
+            "p2": {
+                "parent_id": "p2",
+                "source_path": "README.md",
+                "source_title": "Readme",
+                "source_url": "",
+                "doc_mode": "sub",
+                "heading_path": "Details",
+                "heading_level": 2,
+                "parent_index": 1,
+                "parent_start": 12,
+                "parent_end": 22,
+                "text": "parent two",
+                "child_ids": ["c3"],
+                "chunk_strategy_version": RAGAgent.WIKI_CHUNK_STRATEGY_VERSION,
+            },
+        }
+    }
+    agent.repo_parent_orders = {"repo": ["p1", "p2"]}
+    child_a = Document(
+        page_content="child a", metadata={"parent_id": "p1", "chunk_id": "c1"}
+    )
+    child_b = Document(
+        page_content="child b", metadata={"parent_id": "p1", "chunk_id": "c2"}
+    )
+    child_c = Document(
+        page_content="child c", metadata={"parent_id": "p2", "chunk_id": "c3"}
+    )
+
+    selected = agent._select_final_documents(
+        "question", [(child_a, 0.9, 0), (child_b, 0.8, 0), (child_c, 0.7, 0)], "repo"
+    )
+
+    assert [doc.metadata["parent_id"] for doc in selected] == ["p1", "p2"]
+    assert [doc.page_content for doc in selected] == ["parent one", "parent two"]
+
+
+def test_fast_parent_backfill_uses_lower_ranked_children_after_dedupe():
+    agent = RAGAgent(mode="fast", use_cross_encoder=False)
+
+    def parent(parent_id, index):
+        return {
+            "parent_id": parent_id,
+            "source_path": "README.md",
+            "source_title": "Readme",
+            "source_url": "",
+            "doc_mode": "sub",
+            "heading_path": f"Section {index}",
+            "heading_level": 2,
+            "parent_index": index,
+            "parent_start": index * 1000,
+            "parent_end": index * 1000 + 900,
+            "text": f"{parent_id} " + ("x" * 900),
+            "child_ids": [f"{parent_id}-child"],
+            "chunk_strategy_version": RAGAgent.WIKI_CHUNK_STRATEGY_VERSION,
+        }
+
+    agent.repo_parent_stores = {
+        "repo": {f"p{index}": parent(f"p{index}", index) for index in range(1, 6)}
+    }
+    agent.repo_parent_orders = {"repo": [f"p{index}" for index in range(1, 6)]}
+
+    accumulated_docs = [
+        (
+            Document(
+                page_content=f"duplicate child {index}",
+                metadata={"parent_id": "p1", "chunk_id": f"p1-c{index}"},
+            ),
+            1.0 - index * 0.01,
+            0,
+        )
+        for index in range(5)
+    ]
+    accumulated_docs.extend(
+        (
+            Document(
+                page_content=f"child {index}",
+                metadata={"parent_id": f"p{index}", "chunk_id": f"p{index}-child"},
+            ),
+            0.8 - index * 0.01,
+            0,
+        )
+        for index in range(2, 6)
+    )
+
+    selected = agent._select_final_documents("question", accumulated_docs, "repo")
+
+    assert [doc.metadata["parent_id"] for doc in selected] == [
+        "p1",
+        "p2",
+        "p3",
+        "p4",
+        "p5",
+    ]
+
+
+def test_smart_parent_expansion_uses_adjacent_parent_index_across_headings():
+    agent = RAGAgent(mode="smart", use_cross_encoder=False)
+    agent.repo_parent_stores = {
+        "repo": {
+            "p1": {
+                "parent_id": "p1",
+                "source_path": "README.md",
+                "source_title": "Readme",
+                "source_url": "",
+                "doc_mode": "sub",
+                "heading_path": "Overview",
+                "heading_level": 1,
+                "parent_index": 0,
+                "parent_start": 0,
+                "parent_end": 100,
+                "text": "previous parent",
+                "child_ids": ["c1"],
+                "chunk_strategy_version": RAGAgent.WIKI_CHUNK_STRATEGY_VERSION,
+            },
+            "p2": {
+                "parent_id": "p2",
+                "source_path": "README.md",
+                "source_title": "Readme",
+                "source_url": "",
+                "doc_mode": "sub",
+                "heading_path": "Details",
+                "heading_level": 2,
+                "parent_index": 1,
+                "parent_start": 101,
+                "parent_end": 200,
+                "text": "selected parent",
+                "child_ids": ["c2"],
+                "chunk_strategy_version": RAGAgent.WIKI_CHUNK_STRATEGY_VERSION,
+            },
+            "p3": {
+                "parent_id": "p3",
+                "source_path": "README.md",
+                "source_title": "Readme",
+                "source_url": "",
+                "doc_mode": "sub",
+                "heading_path": "Appendix",
+                "heading_level": 2,
+                "parent_index": 2,
+                "parent_start": 201,
+                "parent_end": 300,
+                "text": "next parent",
+                "child_ids": ["c3"],
+                "chunk_strategy_version": RAGAgent.WIKI_CHUNK_STRATEGY_VERSION,
+            },
+        }
+    }
+    agent.repo_parent_orders = {"repo": ["p1", "p2", "p3"]}
+    child_a = Document(
+        page_content="child a", metadata={"parent_id": "p2", "chunk_id": "c2"}
+    )
+
+    selected = agent._select_final_documents(
+        "question",
+        [(child_a, 0.9, 0)],
+        "repo",
+    )
+
+    assert [doc.metadata["parent_id"] for doc in selected] == ["p2", "p1", "p3"]
+    assert selected[1].metadata["expanded_from_parent_id"] == "p2"
+    assert selected[2].metadata["expanded_from_parent_id"] == "p2"
+
+
+def test_fast_mode_short_parent_selection_expands_one_neighbor():
+    agent = RAGAgent(mode="fast", use_cross_encoder=False)
+    agent.repo_parent_stores = {
+        "repo": {
+            "p1": {
+                "parent_id": "p1",
+                "source_path": "README.md",
+                "source_title": "Readme",
+                "source_url": "",
+                "doc_mode": "sub",
+                "heading_path": "Overview",
+                "heading_level": 1,
+                "parent_index": 0,
+                "parent_start": 0,
+                "parent_end": 5,
+                "text": "short",
+                "child_ids": ["c1"],
+                "chunk_strategy_version": RAGAgent.WIKI_CHUNK_STRATEGY_VERSION,
+            },
+            "p2": {
+                "parent_id": "p2",
+                "source_path": "README.md",
+                "source_title": "Readme",
+                "source_url": "",
+                "doc_mode": "sub",
+                "heading_path": "Overview",
+                "heading_level": 1,
+                "parent_index": 1,
+                "parent_start": 6,
+                "parent_end": 15,
+                "text": "neighbor",
+                "child_ids": ["c2"],
+                "chunk_strategy_version": RAGAgent.WIKI_CHUNK_STRATEGY_VERSION,
+            },
+        }
+    }
+    agent.repo_parent_orders = {"repo": ["p1", "p2"]}
+    child = Document(
+        page_content="child", metadata={"parent_id": "p1", "chunk_id": "c1"}
+    )
+
+    selected = agent._select_final_documents("question", [(child, 0.9, 0)], "repo")
+
+    assert [doc.metadata["parent_id"] for doc in selected] == ["p1", "p2"]
+    assert selected[1].metadata["expanded_from_parent_id"] == "p1"
+
+
+def test_fast_mode_long_parent_selection_does_not_expand_neighbors():
+    agent = RAGAgent(mode="fast", use_cross_encoder=False)
+    agent.repo_parent_stores = {
+        "repo": {
+            "p1": {
+                "parent_id": "p1",
+                "source_path": "README.md",
+                "source_title": "Readme",
+                "source_url": "",
+                "doc_mode": "sub",
+                "heading_path": "Overview",
+                "heading_level": 1,
+                "parent_index": 0,
+                "parent_start": 0,
+                "parent_end": 1200,
+                "text": "long parent " * 120,
+                "child_ids": ["c1"],
+                "chunk_strategy_version": RAGAgent.WIKI_CHUNK_STRATEGY_VERSION,
+            },
+            "p2": {
+                "parent_id": "p2",
+                "source_path": "README.md",
+                "source_title": "Readme",
+                "source_url": "",
+                "doc_mode": "sub",
+                "heading_path": "Details",
+                "heading_level": 2,
+                "parent_index": 1,
+                "parent_start": 1201,
+                "parent_end": 1300,
+                "text": "neighbor",
+                "child_ids": ["c2"],
+                "chunk_strategy_version": RAGAgent.WIKI_CHUNK_STRATEGY_VERSION,
+            },
+        }
+    }
+    agent.repo_parent_orders = {"repo": ["p1", "p2"]}
+    child = Document(
+        page_content="child", metadata={"parent_id": "p1", "chunk_id": "c1"}
+    )
+
+    selected = agent._select_final_documents("question", [(child, 0.9, 0)], "repo")
+
+    assert [doc.metadata["parent_id"] for doc in selected] == ["p1"]
+    assert all("expanded_from_parent_id" not in doc.metadata for doc in selected)
+
+
+def test_parent_context_budget_skip_is_logged(caplog):
+    agent = RAGAgent(mode="smart", use_cross_encoder=False)
+    agent.WIKI_MAX_PARENT_CONTEXT_CHARS = 16
+    agent.repo_parent_stores = {
+        "repo": {
+            "p1": {
+                "parent_id": "p1",
+                "source_path": "README.md",
+                "source_title": "Readme",
+                "source_url": "",
+                "doc_mode": "sub",
+                "heading_path": "Overview",
+                "heading_level": 1,
+                "parent_index": 0,
+                "parent_start": 0,
+                "parent_end": 8,
+                "text": "selected",
+                "child_ids": ["c1"],
+                "chunk_strategy_version": RAGAgent.WIKI_CHUNK_STRATEGY_VERSION,
+            },
+            "p2": {
+                "parent_id": "p2",
+                "source_path": "README.md",
+                "source_title": "Readme",
+                "source_url": "",
+                "doc_mode": "sub",
+                "heading_path": "Details",
+                "heading_level": 2,
+                "parent_index": 1,
+                "parent_start": 9,
+                "parent_end": 25,
+                "text": "large neighbor",
+                "child_ids": ["c2"],
+                "chunk_strategy_version": RAGAgent.WIKI_CHUNK_STRATEGY_VERSION,
+            },
+        }
+    }
+    agent.repo_parent_orders = {"repo": ["p1", "p2"]}
+    caplog.set_level(logging.INFO, logger="agents.rag_agent")
+    child = Document(
+        page_content="child", metadata={"parent_id": "p1", "chunk_id": "c1"}
+    )
+
+    selected = agent._select_final_documents("question", [(child, 0.9, 0)], "repo")
+
+    assert [doc.metadata["parent_id"] for doc in selected] == ["p1"]
+    assert "rag_parent_context_budget_skip" in caplog.text
+    assert "parent_id=p2" in caplog.text
+
+
+def test_cite_context_reuses_file_level_source_label_for_multiple_parents():
+    agent = RAGAgent(mode="cite", use_cross_encoder=False)
+    docs = [
+        Document(
+            page_content="first parent",
+            metadata={
+                "parent_id": "p1",
+                "source_path": "README.md",
+                "source_title": "Readme",
+                "doc_mode": "sub",
+                "heading_path": "Overview",
+            },
+        ),
+        Document(
+            page_content="second parent",
+            metadata={
+                "parent_id": "p2",
+                "source_path": "README.md",
+                "source_title": "Readme",
+                "doc_mode": "sub",
+                "heading_path": "Details",
+                "expanded_from_parent_id": "p1",
+            },
+        ),
+    ]
+
+    context = agent._build_context_from_docs(docs)
+    references = agent._extract_references_from_docs(docs)
+
+    assert len(references) == 1
+    assert context.count("[S1] Readme") == 2
+    assert "[S2]" not in context
+    assert "Context expansion: neighboring parent window" in context
+    assert "Context expansion: neighboring section" not in context
+
+
+def test_effective_wiki_fingerprint_includes_chunk_strategy(monkeypatch, tmp_path):
+    service = make_service(tmp_path)
+    write_wiki_file(tmp_path, "sub", "README.md", "# Doc\ncontent\n")
+    raw_fingerprint, _ = service._fingerprint_wiki(
+        str(tmp_path / ".wikis" / "sub" / "github_owner_repo"),
+        "sub",
+        [],
+    )
+    expected = RAGAgent.effective_wiki_fingerprint(raw_fingerprint)
+
+    service.ask(rag_request())
+
+    assert FakeRAGAgent.instances[0].initialized[0]["wiki_fingerprint"] == expected
+    assert FakeRAGAgent.instances[0].initialized[0]["wiki_fingerprint_is_effective"]
+
+    original = RAGAgent.effective_wiki_fingerprint("same-wiki")
+    monkeypatch.setattr(RAGAgent, "WIKI_CHILD_MAX_CHARS", 777)
+    changed = RAGAgent.effective_wiki_fingerprint("same-wiki")
+    assert changed != original
+
+
+def test_direct_agent_init_repo_normalizes_raw_fingerprint(tmp_path, monkeypatch):
+    class FakeChroma:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+            self.docs = []
+
+        def get(self):
+            return {"ids": []}
+
+        def add_documents(self, docs):
+            self.docs.extend(docs)
+
+    wiki_dir = tmp_path / ".wikis" / "sub" / "github_owner_repo"
+    wiki_dir.mkdir(parents=True)
+    (wiki_dir / "README.md").write_text("# Doc\ncontent\n", encoding="utf-8")
+
+    persist_calls = []
+
+    def fake_persist(repo_dir, doc_mode="legacy", wiki_fingerprint="legacy"):
+        persist_calls.append(wiki_fingerprint)
+        return str(tmp_path / ".chroma_dbs" / repo_dir / doc_mode / wiki_fingerprint)
+
+    monkeypatch.setattr("agents.rag_agent.create_embeddings", lambda _model: object())
+    monkeypatch.setattr("agents.rag_agent.Chroma", FakeChroma)
+    agent = RAGAgent(wikis_dir=str(tmp_path / ".wikis"), mode="fast")
+    monkeypatch.setattr(agent, "_get_vectorstore_persist_directory", fake_persist)
+
+    agent.init_repo("github_owner_repo", wiki_fingerprint="raw-wiki")
+
+    assert persist_calls
+    assert persist_calls[0] == RAGAgent.effective_wiki_fingerprint("raw-wiki")
+
+
 def test_init_repo_discovers_nested_wiki_without_explicit_path(tmp_path, monkeypatch):
     class FakeChroma:
         def __init__(self, **kwargs):
@@ -399,11 +1038,26 @@ def test_init_repo_discovers_nested_wiki_without_explicit_path(tmp_path, monkeyp
     wiki_dir = tmp_path / ".wikis" / "moe" / "github_owner_repo"
     wiki_dir.mkdir(parents=True)
     (wiki_dir / "README.md").write_text("# Moe Doc\ncontent\n", encoding="utf-8")
+    (wiki_dir / ".hidden").mkdir()
+    (wiki_dir / ".hidden" / "secret.md").write_text(
+        "# Hidden\nsecret\n", encoding="utf-8"
+    )
+    (wiki_dir / ".staging").mkdir()
+    (wiki_dir / ".staging" / "draft.md").write_text(
+        "# Draft\nsecret\n", encoding="utf-8"
+    )
 
     monkeypatch.setattr("agents.rag_agent.create_embeddings", lambda _model: object())
     monkeypatch.setattr("agents.rag_agent.Chroma", FakeChroma)
 
     agent = RAGAgent(wikis_dir=str(tmp_path / ".wikis"), mode="fast")
+    monkeypatch.setattr(
+        agent,
+        "_get_vectorstore_persist_directory",
+        lambda repo_dir, doc_mode="legacy", wiki_fingerprint="legacy": str(
+            tmp_path / ".chroma_dbs" / repo_dir / doc_mode / wiki_fingerprint
+        ),
+    )
     agent.init_repo("owner_repo")
 
     vectorstore = agent.vectorstores["owner_repo"]

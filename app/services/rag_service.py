@@ -266,6 +266,9 @@ class RAGService:
             hasher.update(str(stat_result.st_mtime_ns).encode("ascii"))
             hasher.update(b"\0")
             hasher.update(str(stat_result.st_size).encode("ascii"))
+            hasher.update(b"\0")
+            content_digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+            hasher.update(content_digest.encode("ascii"))
             hasher.update(b"\n")
 
             file_info = file_map.get(rel_path)
@@ -335,6 +338,7 @@ class RAGService:
             wiki_fingerprint, source_files = self._fingerprint_wiki(
                 wiki_info.wiki_path, doc_mode, wiki_info.files
             )
+            index_fingerprint = RAGAgent.effective_wiki_fingerprint(wiki_fingerprint)
         except RAGBusinessError:
             self._evict_repo_cache(platform, request.owner, request.repo, doc_mode)
             raise
@@ -347,7 +351,7 @@ class RAGService:
             rag_mode,
             embedding_model,
             repo_artifact_dir,
-            wiki_fingerprint,
+            index_fingerprint,
         )
 
         self._evict_repo_cache(
@@ -357,7 +361,7 @@ class RAGService:
             doc_mode,
             keep_key=cache_key,
             keep_artifact_dir=repo_artifact_dir,
-            keep_fingerprint=wiki_fingerprint,
+            keep_fingerprint=index_fingerprint,
         )
 
         with self._cache_guard:
@@ -382,8 +386,9 @@ class RAGService:
                             wiki_path=wiki_info.wiki_path,
                             wiki_url=wiki_info.wiki_url,
                             doc_mode=doc_mode,
-                            wiki_fingerprint=wiki_fingerprint,
+                            wiki_fingerprint=index_fingerprint,
                             source_files=source_files,
+                            wiki_fingerprint_is_effective=True,
                         )
                     except RAGBusinessError:
                         raise
