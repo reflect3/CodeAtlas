@@ -80,6 +80,7 @@ pnpm-debug.log*
 # Generated docs
 display/_book/
 display/SUMMARY.md
+docs/rag-dialog-flow.drawio
 
 # Local AI workspace files
 .claude/

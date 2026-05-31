@@ -63,6 +63,12 @@ class GlobalConfig:
     RAG_SOURCE_SEARCH_MAX_FILE_BYTES: int
     RAG_SOURCE_SEARCH_SNIPPET_CONTEXT_LINES: int
     RAG_SOURCE_SEARCH_MAX_CONTEXT_CHARS: int
+    RAG_HYBRID_RETRIEVAL_ENABLED: bool
+    RAG_BM25_TOP_K_MULTIPLIER: int
+    RAG_BM25_PATH_WEIGHT: int
+    RAG_BM25_TITLE_WEIGHT: int
+    RAG_RRF_DENSE_WEIGHT: float
+    RAG_RRF_BM25_WEIGHT: float
 
     @staticmethod
     def _env_bool(name: str, default: bool) -> bool:
@@ -78,6 +84,16 @@ class GlobalConfig:
             return default
         try:
             return int(value)
+        except ValueError:
+            return default
+
+    @staticmethod
+    def _env_float(name: str, default: float) -> float:
+        value = os.getenv(name)
+        if value is None:
+            return default
+        try:
+            return float(value)
         except ValueError:
             return default
 
@@ -122,6 +138,14 @@ class GlobalConfig:
         self.RAG_SOURCE_SEARCH_MAX_CONTEXT_CHARS = self._env_int(
             "RAG_SOURCE_SEARCH_MAX_CONTEXT_CHARS", 12000
         )
+        self.RAG_HYBRID_RETRIEVAL_ENABLED = self._env_bool(
+            "RAG_HYBRID_RETRIEVAL_ENABLED", True
+        )
+        self.RAG_BM25_TOP_K_MULTIPLIER = self._env_int("RAG_BM25_TOP_K_MULTIPLIER", 1)
+        self.RAG_BM25_PATH_WEIGHT = self._env_int("RAG_BM25_PATH_WEIGHT", 3)
+        self.RAG_BM25_TITLE_WEIGHT = self._env_int("RAG_BM25_TITLE_WEIGHT", 2)
+        self.RAG_RRF_DENSE_WEIGHT = self._env_float("RAG_RRF_DENSE_WEIGHT", 1.0)
+        self.RAG_RRF_BM25_WEIGHT = self._env_float("RAG_RRF_BM25_WEIGHT", 1.0)
 
         match self.LLM_PLATFORM:
             case "ollama":

@@ -1,6 +1,8 @@
 import logging
+import os
 from types import SimpleNamespace
 
+import pytest
 from langchain_core.documents import Document
 from langchain_core.messages import AIMessage, HumanMessage
 
@@ -89,6 +91,33 @@ def test_source_search_uses_lexical_fallback_for_vue(tmp_path):
     assert result.snippets[0].path == "web/src/Widget.vue"
     assert result.snippets[0].kind == "lexical"
     assert "function useWidget" in result.context
+
+
+def test_source_search_skips_symlinked_source_files_outside_repo(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    outside = tmp_path / "outside_secret.py"
+    outside.write_text("class SecretLeak:\n    pass\n", encoding="utf-8")
+    link = repo / "leak.py"
+    try:
+        os.symlink(outside, link)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlink creation is unavailable: {exc}")
+
+    searcher = SourceCodeSearcher(
+        SourceSearchLimits(
+            max_scanned_files=20,
+            max_candidate_files=5,
+            max_snippets=3,
+            snippet_context_lines=0,
+        )
+    )
+
+    result = searcher.search("Where is SecretLeak implemented?", str(repo))
+
+    assert result.status == "no_matches"
+    assert "SecretLeak" not in result.context
+    assert result.diagnostics["skipped_unsafe_files"] == 1
 
 
 def test_source_search_missing_clone_downgrades_to_context_note():

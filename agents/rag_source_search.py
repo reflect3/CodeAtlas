@@ -886,6 +886,7 @@ class SourceCodeSearcher:
         candidates: List[CandidateFile] = []
         scanned_files = 0
         skipped_oversized = 0
+        skipped_unsafe = 0
         read_failures = 0
         stat_seconds = 0.0
         read_seconds = 0.0
@@ -895,7 +896,9 @@ class SourceCodeSearcher:
             dirs[:] = [
                 dirname
                 for dirname in sorted(dirs)
-                if dirname not in ignored_dirs and not dirname.startswith(".#")
+                if dirname not in ignored_dirs
+                and not dirname.startswith(".#")
+                and self._is_safe_source_dir(repo_path, os.path.join(root, dirname))
             ]
             for filename in sorted(filenames):
                 ext = os.path.splitext(filename)[1].lower()
@@ -905,9 +908,13 @@ class SourceCodeSearcher:
                     break
 
                 path = os.path.join(root, filename)
-                rel_path = self._rel_path(repo_path, path)
                 scanned_files += 1
 
+                if not self._is_safe_source_file(repo_path, path):
+                    skipped_unsafe += 1
+                    continue
+
+                rel_path = self._rel_path(repo_path, path)
                 stat_started = time.perf_counter()
                 try:
                     file_size = os.path.getsize(path)
@@ -949,6 +956,7 @@ class SourceCodeSearcher:
             "candidate_files": len(selected),
             "candidate_files_total": len(candidates),
             "skipped_oversized_files": skipped_oversized,
+            "skipped_unsafe_files": skipped_unsafe,
             "read_failures": read_failures,
             "collect_ms": round(collect_seconds * 1000, 2),
             "walk_ms": round(walk_seconds * 1000, 2),
@@ -968,6 +976,27 @@ class SourceCodeSearcher:
     @staticmethod
     def _rel_path(repo_path: str, path: str) -> str:
         return os.path.relpath(path, repo_path).replace("\\", "/")
+
+    @classmethod
+    def _is_safe_source_file(cls, repo_path: str, path: str) -> bool:
+        if os.path.islink(path):
+            return False
+        return cls._path_is_under(repo_path, path)
+
+    @classmethod
+    def _is_safe_source_dir(cls, repo_path: str, path: str) -> bool:
+        if os.path.islink(path):
+            return False
+        return cls._path_is_under(repo_path, path)
+
+    @staticmethod
+    def _path_is_under(parent: str, path: str) -> bool:
+        parent_real = os.path.normcase(os.path.realpath(parent))
+        path_real = os.path.normcase(os.path.realpath(path))
+        try:
+            return os.path.commonpath([parent_real, path_real]) == parent_real
+        except ValueError:
+            return False
 
     @staticmethod
     def _read_text(path: str) -> Optional[str]:

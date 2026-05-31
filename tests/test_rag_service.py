@@ -7,7 +7,8 @@ import time
 import pytest
 from langchain_core.documents import Document
 
-from agents.rag_agent import RAGAgent, RAGAgentError
+from agents.rag_bm25 import WikiBM25Index
+from agents.rag_agent import RAGAgent, RAGAgentError, RetrievalCandidate
 from app.models.rag import RAGAnswerData, RAGQueryRequest, RAGSource, RAGStreamStepData
 from app.services.agent_service import AgentService
 from app.services.rag_service import RAGBusinessError, RAGService
@@ -390,6 +391,157 @@ def test_fast_parent_child_retrieval_overfetches_child_candidates():
     assert result["accumulated_docs"] == []
 
 
+def test_retrieve_node_adds_bm25_candidates_without_pre_rrf_dedupe():
+    class FakeVectorstore:
+        def similarity_search_with_score(self, question, k):
+            return [
+                (
+                    Document(
+                        page_content="dense",
+                        metadata={"chunk_id": "shared", "parent_id": "p1"},
+                    ),
+                    0.25,
+                )
+            ]
+
+    class FakeBM25:
+        def __init__(self):
+            self.calls = []
+
+        def search(self, question, k):
+            self.calls.append((question, k))
+            return [
+                (
+                    Document(
+                        page_content="bm25",
+                        metadata={"chunk_id": "shared", "parent_id": "p1"},
+                    ),
+                    9.0,
+                )
+            ]
+
+    agent = RAGAgent(mode="fast", use_cross_encoder=False)
+    agent.vectorstores = {"repo": FakeVectorstore()}
+    agent.repo_bm25_indexes = {"repo": FakeBM25()}
+
+    result = agent._retrieve_node(
+        {
+            "question": "RAGService",
+            "repo_dir": "repo",
+            "retrieval_count": 0,
+            "accumulated_docs": [],
+            "messages": [],
+        }
+    )
+
+    assert agent.repo_bm25_indexes["repo"].calls == [("RAGService", agent.retrieval_k)]
+    assert [candidate.retriever for candidate in result["accumulated_docs"]] == [
+        "dense",
+        "bm25",
+    ]
+    assert len(result["documents"]) == 1
+
+
+def test_retrieve_node_top_k_multiplier_zero_skips_bm25(caplog):
+    class FakeVectorstore:
+        def similarity_search_with_score(self, question, k):
+            return []
+
+    class FakeBM25:
+        def search(self, question, k):
+            raise AssertionError("BM25 should be skipped")
+
+    agent = RAGAgent(mode="fast", use_cross_encoder=False)
+    agent.bm25_top_k_multiplier = 0
+    agent.vectorstores = {"repo": FakeVectorstore()}
+    agent.repo_bm25_indexes = {"repo": FakeBM25()}
+
+    with caplog.at_level(logging.INFO):
+        result = agent._retrieve_node(
+            {
+                "question": "RAGService",
+                "repo_dir": "repo",
+                "retrieval_count": 0,
+                "accumulated_docs": [],
+                "messages": [],
+            }
+        )
+
+    assert result["accumulated_docs"] == []
+    assert "bm25_skipped_reason=top_k_multiplier_zero" in caplog.text
+
+
+def test_bm25_sidecar_malformed_manifest_rebuilds(tmp_path):
+    agent = RAGAgent(mode="fast", use_cross_encoder=False)
+    bm25_path = tmp_path / "bm25.json"
+    bm25_path.write_text(
+        '{"manifest":{"chunk_count":{}},"documents":[],"tokenized_corpus":[]}',
+        encoding="utf-8",
+    )
+    agent._get_bm25_store_path = lambda *_args: str(bm25_path)
+    docs = [
+        Document(
+            page_content="RAGService prepares repositories",
+            metadata={"chunk_id": "c1", "source_path": "app/services/rag_service.py"},
+        )
+    ]
+
+    agent._load_or_rebuild_bm25_index("repo", "sub", "fingerprint", docs)
+
+    assert agent.repo_bm25_status["repo"] == "ok"
+    assert agent.repo_bm25_indexes["repo"].documents[0].metadata["chunk_id"] == "c1"
+
+
+def test_bm25_sidecar_rebuild_failure_degrades_vector_only(tmp_path, monkeypatch):
+    agent = RAGAgent(mode="fast", use_cross_encoder=False)
+    agent._get_bm25_store_path = lambda *_args: str(tmp_path / "missing-bm25.json")
+
+    def fail_build(*_args, **_kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(WikiBM25Index, "from_documents", fail_build)
+
+    agent._load_or_rebuild_bm25_index("repo", "sub", "fingerprint", [])
+
+    assert "repo" not in agent.repo_bm25_indexes
+    assert agent.repo_bm25_status["repo"] == "rebuild_error:RuntimeError"
+
+
+def test_bm25_sidecar_filtered_doc_count_loads_without_rebuild(tmp_path, monkeypatch):
+    agent = RAGAgent(mode="fast", use_cross_encoder=False)
+    bm25_path = tmp_path / "bm25.json"
+    agent._get_bm25_store_path = lambda *_args: str(bm25_path)
+    docs = [
+        Document(
+            page_content="RAGService prepares repositories",
+            metadata={"chunk_id": "c1", "source_path": "app/services/rag_service.py"},
+        ),
+        Document(
+            page_content="This child is filtered because it has no chunk id",
+            metadata={"source_path": "docs/missing.md"},
+        ),
+    ]
+
+    agent._load_or_rebuild_bm25_index("repo", "sub", "fingerprint", docs)
+    assert agent.repo_bm25_status["repo"] == "ok"
+    assert agent.repo_bm25_indexes["repo"].manifest["chunk_count"] == 1
+
+    calls = []
+
+    def fail_if_rebuilt(*_args, **_kwargs):
+        calls.append("rebuilt")
+        raise RuntimeError("should not rebuild")
+
+    agent.repo_bm25_indexes.clear()
+    monkeypatch.setattr(WikiBM25Index, "from_documents", fail_if_rebuilt)
+
+    agent._load_or_rebuild_bm25_index("repo", "sub", "fingerprint", docs)
+
+    assert calls == []
+    assert agent.repo_bm25_status["repo"] == "ok"
+    assert agent.repo_bm25_indexes["repo"].manifest["chunk_count"] == 1
+
+
 def test_fast_rrf_fusion_skips_cross_encoder(monkeypatch):
     agent = RAGAgent(mode="fast")
     low = Document(page_content="low", metadata={"source": "low.md"})
@@ -407,8 +559,52 @@ def test_fast_rrf_fusion_skips_cross_encoder(monkeypatch):
     )
 
     assert agent.use_cross_encoder is False
-    assert fused == [(high, 0.9), (low, 0.1)]
+    assert [doc for doc, _ in fused] == [high, low]
     assert selected == [high, low]
+
+
+def test_hybrid_rrf_preserves_dense_and_bm25_evidence():
+    agent = RAGAgent(mode="fast")
+    dense_only = Document(
+        page_content="dense only", metadata={"chunk_id": "dense-only"}
+    )
+    both_dense = Document(page_content="both dense", metadata={"chunk_id": "both"})
+    both_bm25 = Document(page_content="both bm25", metadata={"chunk_id": "both"})
+
+    fused = agent._rrf_fusion(
+        [
+            RetrievalCandidate(both_dense, 0.8, "dense", 0, 2, "both"),
+            RetrievalCandidate(dense_only, 0.9, "dense", 0, 1, "dense-only"),
+            RetrievalCandidate(both_bm25, 7.0, "bm25", 0, 1, "both"),
+        ]
+    )
+
+    assert [doc.metadata["chunk_id"] for doc, _ in fused] == ["both", "dense-only"]
+    assert fused[0][1] > fused[1][1]
+
+
+def test_hybrid_rrf_uses_best_rank_once_per_retriever_across_rounds():
+    agent = RAGAgent(mode="smart", use_cross_encoder=False)
+    repeated = Document(page_content="repeat", metadata={"chunk_id": "repeat"})
+    competitor = Document(
+        page_content="competitor", metadata={"chunk_id": "competitor"}
+    )
+
+    fused = agent._rrf_fusion(
+        [
+            RetrievalCandidate(repeated, 0.9, "dense", 0, 1, "repeat"),
+            RetrievalCandidate(repeated, 0.95, "dense", 1, 1, "repeat"),
+            RetrievalCandidate(competitor, 0.8, "dense", 0, 2, "competitor"),
+            RetrievalCandidate(competitor, 8.0, "bm25", 0, 1, "competitor"),
+        ]
+    )
+
+    scores = {doc.metadata["chunk_id"]: score for doc, score in fused}
+    assert scores["repeat"] == pytest.approx(1 / (agent.rrf_k + 1))
+    assert scores["competitor"] == pytest.approx(
+        1 / (agent.rrf_k + 2) + 1 / (agent.rrf_k + 1)
+    )
+    assert [doc.metadata["chunk_id"] for doc, _ in fused] == ["competitor", "repeat"]
 
 
 def test_smart_rerank_uses_cross_encoder_when_enabled(monkeypatch):

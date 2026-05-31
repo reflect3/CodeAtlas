@@ -5,8 +5,19 @@ import re
 import time
 import uuid
 from collections import defaultdict
+from dataclasses import dataclass
 from datetime import datetime
-from typing import TypedDict, List, Annotated, Sequence, Tuple, Dict, Optional, Any
+from typing import (
+    TypedDict,
+    List,
+    Annotated,
+    Sequence,
+    Tuple,
+    Dict,
+    Optional,
+    Any,
+    Literal,
+)
 from textwrap import dedent
 
 from langchain_chroma import Chroma
@@ -19,14 +30,26 @@ from sentence_transformers import CrossEncoder
 
 from config import CONFIG
 from agents.embeddings import create_embeddings
+from agents.rag_bm25 import WikiBM25Index, WikiBM25IndexMiss
 from agents.rag_source_search import SourceCodeSearcher, should_search_source
 from app.models.rag import RAGAnswerData, RAGChatMessage, RAGSource, RAGStreamStepData
 
 
 logger = logging.getLogger(__name__)
 
-# Type alias for accumulated document: (Document, similarity_score, retrieval_round)
-AccumulatedDoc = Tuple[Document, float, int]
+
+@dataclass(frozen=True)
+class RetrievalCandidate:
+    document: Document
+    raw_score: float
+    retriever: Literal["dense", "bm25"]
+    round_num: int
+    rank: int
+    identity: str
+
+
+# Accumulated retrieval evidence before identity-level fusion.
+AccumulatedDoc = RetrievalCandidate
 
 
 class RAGAgentError(RuntimeError):
@@ -40,7 +63,7 @@ class RAGState(TypedDict):
     question: str
     original_question: str
     documents: List[Document]
-    accumulated_docs: List[AccumulatedDoc]  # Accumulated docs across retrieval rounds
+    accumulated_docs: List[AccumulatedDoc]
     answer: str
     thinking: str
     is_sufficient: bool
@@ -130,12 +153,38 @@ class RAGAgent:
         self.repo_wiki_meta: Dict[str, Dict[str, Any]] = {}
         self.repo_parent_stores: Dict[str, Dict[str, Dict[str, Any]]] = {}
         self.repo_parent_orders: Dict[str, List[str]] = {}
+        self.repo_bm25_indexes: Dict[str, WikiBM25Index] = {}
+        self.repo_bm25_status: Dict[str, str] = {}
         self.source_searcher = SourceCodeSearcher()
 
         # RRF and reranking settings
         self.rrf_k = rrf_k
         self.rerank_top_n = rerank_top_n
         self.final_top_k = final_top_k
+        self.hybrid_retrieval_enabled = bool(
+            getattr(CONFIG, "RAG_HYBRID_RETRIEVAL_ENABLED", True)
+        )
+        self.bm25_top_k_multiplier = max(
+            0, int(getattr(CONFIG, "RAG_BM25_TOP_K_MULTIPLIER", 1))
+        )
+        self.bm25_path_weight = max(1, int(getattr(CONFIG, "RAG_BM25_PATH_WEIGHT", 3)))
+        self.bm25_title_weight = max(
+            1, int(getattr(CONFIG, "RAG_BM25_TITLE_WEIGHT", 2))
+        )
+        self.rrf_dense_weight = max(
+            0.0, float(getattr(CONFIG, "RAG_RRF_DENSE_WEIGHT", 1.0))
+        )
+        self.rrf_bm25_weight = max(
+            0.0, float(getattr(CONFIG, "RAG_RRF_BM25_WEIGHT", 1.0))
+        )
+        if self.rrf_dense_weight == 0 and self.rrf_bm25_weight == 0:
+            logger.warning(
+                "rag_hybrid_config invalid_rrf_weights dense=%s bm25=%s fallback=1.0/1.0",
+                self.rrf_dense_weight,
+                self.rrf_bm25_weight,
+            )
+            self.rrf_dense_weight = 1.0
+            self.rrf_bm25_weight = 1.0
         # Fast mode should avoid CrossEncoder cold-start and inference cost.
         self.use_cross_encoder = use_cross_encoder and mode != "fast"
         self.cross_encoder_model = cross_encoder_model or CONFIG.RERANK_MODEL
@@ -205,6 +254,33 @@ class RAGAgent:
             ),
             "parents.json",
         )
+
+    def _get_bm25_store_path(
+        self, repo_dir: str, doc_mode: str, wiki_fingerprint: str
+    ) -> str:
+        return os.path.join(
+            self._get_vectorstore_persist_directory(
+                repo_dir, doc_mode, wiki_fingerprint
+            ),
+            "bm25.json",
+        )
+
+    def _expected_bm25_manifest(
+        self,
+        repo_dir: str,
+        doc_mode: str,
+        wiki_fingerprint: str,
+        child_count: int,
+    ) -> Dict[str, Any]:
+        return {
+            "repo_dir": repo_dir,
+            "doc_mode": doc_mode,
+            "effective_wiki_fingerprint": wiki_fingerprint,
+            "chunk_strategy_version": self.WIKI_CHUNK_STRATEGY_VERSION,
+            "chunk_count": child_count,
+            "path_weight": self.bm25_path_weight,
+            "title_weight": self.bm25_title_weight,
+        }
 
     @classmethod
     def _stable_chunk_id(cls, *parts: Any) -> str:
@@ -915,14 +991,7 @@ class RAGAgent:
         }
 
     def _retrieve_node(self, state: RAGState) -> RAGState:
-        """Retrieve relevant documents from vectorstore and accumulate results.
-
-        Uses similarity_search_with_score to get similarity scores.
-        Accumulates documents across retrieval rounds instead of overwriting.
-        Deduplicates by source, keeping the highest-scored version.
-
-        On retry, k is scaled up: k * (retrieval_count + 1)
-        """
+        """Retrieve ranked dense/BM25 child candidates and accumulate evidence."""
         question = state["question"]
         repo_dir = state["repo_dir"]
         retrieval_count = state.get("retrieval_count", 0)
@@ -935,12 +1004,11 @@ class RAGAgent:
             # starve the final parent context in fast mode.
             current_k = max(current_k, self.rerank_top_n)
 
-        # Get existing accumulated docs
         accumulated_docs: List[AccumulatedDoc] = list(
             state.get("accumulated_docs") or []
         )
+        new_candidates: List[RetrievalCandidate] = []
 
-        # Retrieve with scores
         if repo_dir and repo_dir in self.vectorstores:
             docs_with_scores = self.vectorstores[repo_dir].similarity_search_with_score(
                 question, k=current_k
@@ -951,35 +1019,82 @@ class RAGAgent:
                 f"No vectorstore is available for repository '{repo_dir}'.",
             )
 
-        # Build a map of source -> best (doc, score, round) for deduplication
-        source_to_best: Dict[str, AccumulatedDoc] = {}
-
-        # First, add existing accumulated docs to the map
-        for doc, score, round_num in accumulated_docs:
-            source = self._get_doc_source(doc)
-            if source not in source_to_best or score > source_to_best[source][1]:
-                source_to_best[source] = (doc, score, round_num)
-
-        # Then, add new docs (current round)
         # Note: Chroma returns (doc, distance), lower distance = more similar
         # We convert distance to similarity score: score = 1 / (1 + distance)
-        for doc, distance in docs_with_scores:
+        for rank, (doc, distance) in enumerate(docs_with_scores, start=1):
             similarity_score = 1.0 / (1.0 + distance)
-            source = self._get_doc_source(doc)
-            if (
-                source not in source_to_best
-                or similarity_score > source_to_best[source][1]
-            ):
-                source_to_best[source] = (doc, similarity_score, retrieval_count)
+            new_candidates.append(
+                RetrievalCandidate(
+                    document=doc,
+                    raw_score=similarity_score,
+                    retriever="dense",
+                    round_num=retrieval_count,
+                    rank=rank,
+                    identity=self._get_doc_source(doc),
+                )
+            )
 
-        # Convert back to list
-        new_accumulated_docs = list(source_to_best.values())
+        bm25_results: List[Tuple[Document, float]] = []
+        bm25_skipped_reason = ""
+        bm25_available = repo_dir in self.repo_bm25_indexes
+        bm25_k = 0
+        if not self.hybrid_retrieval_enabled:
+            bm25_skipped_reason = "hybrid_disabled"
+        elif self.bm25_top_k_multiplier == 0:
+            bm25_skipped_reason = "top_k_multiplier_zero"
+        elif not bm25_available:
+            bm25_skipped_reason = self.repo_bm25_status.get(repo_dir) or "unavailable"
+        else:
+            bm25_k = current_k * self.bm25_top_k_multiplier
+            try:
+                bm25_results = self.repo_bm25_indexes[repo_dir].search(
+                    question, k=bm25_k
+                )
+            except Exception as exc:
+                bm25_skipped_reason = f"query_error:{type(exc).__name__}"
+                self.repo_bm25_status[repo_dir] = bm25_skipped_reason
+                logger.warning(
+                    "rag_bm25_query_failed repo=%s doc_mode=%s reason=%s exception=%s",
+                    repo_dir,
+                    (self.repo_wiki_meta.get(repo_dir) or {}).get("doc_mode", ""),
+                    bm25_skipped_reason,
+                    type(exc).__name__,
+                )
 
-        # Also update documents for backward compatibility (will be replaced in generate)
-        current_docs = [doc for doc, _, _ in new_accumulated_docs]
+        for rank, (doc, score) in enumerate(bm25_results, start=1):
+            new_candidates.append(
+                RetrievalCandidate(
+                    document=doc,
+                    raw_score=float(score),
+                    retriever="bm25",
+                    round_num=retrieval_count,
+                    rank=rank,
+                    identity=self._get_doc_source(doc),
+                )
+            )
 
-        new_docs_count = len(docs_with_scores)
-        total_unique = len(new_accumulated_docs)
+        new_accumulated_docs = accumulated_docs + new_candidates
+        current_docs = self._unique_documents_by_identity(new_accumulated_docs)
+        candidate_count = len(new_accumulated_docs)
+        unique_child_count = len(current_docs)
+        fused_count = len(self._rrf_fusion(new_accumulated_docs))
+
+        logger.info(
+            "rag_retrieve round=%s dense_k=%s bm25_k=%s dense_count=%s bm25_count=%s "
+            "candidate_count=%s unique_child_count=%s hybrid_enabled=%s "
+            "bm25_available=%s bm25_skipped_reason=%s fused_count=%s",
+            retrieval_count,
+            current_k,
+            bm25_k,
+            len(docs_with_scores),
+            len(bm25_results),
+            candidate_count,
+            unique_child_count,
+            self.hybrid_retrieval_enabled,
+            bm25_available,
+            bm25_skipped_reason,
+            fused_count,
+        )
 
         return {
             "documents": current_docs,
@@ -987,11 +1102,26 @@ class RAGAgent:
             "messages": state["messages"]
             + [
                 SystemMessage(
-                    content=f"[Retrieve]: Found {new_docs_count} docs (round {retrieval_count}, k={current_k}), "
-                    f"total unique: {total_unique}"
+                    content=(
+                        f"[Retrieve]: round={retrieval_count} dense={len(docs_with_scores)} "
+                        f"bm25={len(bm25_results)} candidates={candidate_count} "
+                        f"unique_children={unique_child_count} fused={fused_count}"
+                    )
                 )
             ],
         }
+
+    def _unique_documents_by_identity(
+        self, accumulated_docs: List[AccumulatedDoc]
+    ) -> List[Document]:
+        seen = set()
+        docs: List[Document] = []
+        for candidate in self._normalize_retrieval_candidates(accumulated_docs):
+            if candidate.identity in seen:
+                continue
+            seen.add(candidate.identity)
+            docs.append(candidate.document)
+        return docs
 
     @staticmethod
     def _get_doc_source(doc: Document) -> str:
@@ -1019,56 +1149,105 @@ class RAGAgent:
     def _rrf_fusion(
         self, accumulated_docs: List[AccumulatedDoc]
     ) -> List[Tuple[Document, float]]:
-        """Apply Reciprocal Rank Fusion to merge multi-round retrieval results.
-
-        RRF formula: score(d) = Σ 1/(k + rank_i)
-        where k is a constant (default 60) and rank_i is the rank in each round.
-
-        Args:
-            accumulated_docs: List of (Document, similarity_score, retrieval_round)
-
-        Returns:
-            List of (Document, rrf_score) sorted by RRF score descending
-        """
+        """Apply weighted RRF across dense and BM25 ranked child candidates."""
         if not accumulated_docs:
             return []
 
-        if self.mode == "fast":
-            ranked = sorted(accumulated_docs, key=lambda x: x[1], reverse=True)
-            # Parent backfill can collapse many child hits into one parent. Keep
-            # the full fast candidate list so lower-ranked children can still
-            # fill the final parent set after dedupe.
-            return [(doc, score) for doc, score, _ in ranked]
-
-        # Group documents by retrieval round
-        rounds: Dict[int, List[Tuple[Document, float]]] = defaultdict(list)
-        for doc, score, round_num in accumulated_docs:
-            rounds[round_num].append((doc, score))
-
-        # Sort each round by similarity score (descending) to get ranks
-        for round_num in rounds:
-            rounds[round_num].sort(key=lambda x: x[1], reverse=True)
-
-        # Calculate RRF score for each document
-        # Use source as key to handle same doc appearing in multiple rounds
-        source_to_doc: Dict[str, Document] = {}
+        candidates = self._normalize_retrieval_candidates(accumulated_docs)
+        best_by_identity_retriever: Dict[Tuple[str, str], RetrievalCandidate] = {}
+        source_to_doc: Dict[str, RetrievalCandidate] = {}
         rrf_scores: Dict[str, float] = defaultdict(float)
+        dense_scores: Dict[str, float] = defaultdict(float)
+        bm25_scores: Dict[str, float] = defaultdict(float)
 
-        for round_num, docs_in_round in rounds.items():
-            for rank, (doc, _) in enumerate(docs_in_round, start=1):
-                source = self._get_doc_source(doc)
-                source_to_doc[source] = doc
-                # RRF formula: 1 / (k + rank)
-                rrf_scores[source] += 1.0 / (self.rrf_k + rank)
+        for candidate in candidates:
+            key = (candidate.identity, candidate.retriever)
+            current = best_by_identity_retriever.get(key)
+            if current and (current.rank, -current.raw_score) <= (
+                candidate.rank,
+                -candidate.raw_score,
+            ):
+                continue
+            best_by_identity_retriever[key] = candidate
 
-        # Build result list sorted by RRF score
+        for candidate in best_by_identity_retriever.values():
+            weight = (
+                self.rrf_dense_weight
+                if candidate.retriever == "dense"
+                else self.rrf_bm25_weight
+            )
+            if weight > 0:
+                rrf_scores[candidate.identity] += weight / (self.rrf_k + candidate.rank)
+            if candidate.retriever == "dense":
+                dense_scores[candidate.identity] = max(
+                    dense_scores[candidate.identity], candidate.raw_score
+                )
+            else:
+                bm25_scores[candidate.identity] = max(
+                    bm25_scores[candidate.identity], candidate.raw_score
+                )
+            chosen = source_to_doc.get(candidate.identity)
+            if chosen is None or self._candidate_doc_sort_key(
+                candidate
+            ) < self._candidate_doc_sort_key(chosen):
+                source_to_doc[candidate.identity] = candidate
+
+        retriever_counts: Dict[str, int] = defaultdict(int)
+        best_ranks: Dict[str, int] = defaultdict(lambda: 10**9)
+        for identity, retriever in best_by_identity_retriever:
+            retriever_counts[identity] += 1
+            best_ranks[identity] = min(
+                best_ranks[identity],
+                best_by_identity_retriever[(identity, retriever)].rank,
+            )
+
         result = [
-            (source_to_doc[source], rrf_score)
-            for source, rrf_score in rrf_scores.items()
+            (source_to_doc[identity].document, rrf_score)
+            for identity, rrf_score in rrf_scores.items()
         ]
-        result.sort(key=lambda x: x[1], reverse=True)
-
+        result.sort(
+            key=lambda item: (
+                -item[1],
+                -retriever_counts[self._get_doc_source(item[0])],
+                best_ranks[self._get_doc_source(item[0])],
+                -dense_scores[self._get_doc_source(item[0])],
+                -bm25_scores[self._get_doc_source(item[0])],
+                self._get_doc_source(item[0]),
+            )
+        )
         return result
+
+    @staticmethod
+    def _candidate_doc_sort_key(candidate: RetrievalCandidate) -> Tuple[int, int, str]:
+        retriever_priority = 0 if candidate.retriever == "dense" else 1
+        return (candidate.rank, retriever_priority, candidate.identity)
+
+    def _normalize_retrieval_candidates(
+        self, accumulated_docs: List[AccumulatedDoc]
+    ) -> List[RetrievalCandidate]:
+        candidates: List[RetrievalCandidate] = []
+        legacy_rounds: Dict[int, List[Tuple[Document, float]]] = defaultdict(list)
+        for item in accumulated_docs:
+            if isinstance(item, RetrievalCandidate):
+                candidates.append(item)
+            else:
+                doc, score, round_num = item
+                legacy_rounds[int(round_num)].append((doc, float(score)))
+
+        for round_num, docs_with_scores in legacy_rounds.items():
+            docs_with_scores.sort(key=lambda value: value[1], reverse=True)
+            for rank, (doc, score) in enumerate(docs_with_scores, start=1):
+                candidates.append(
+                    RetrievalCandidate(
+                        document=doc,
+                        raw_score=score,
+                        retriever="dense",
+                        round_num=round_num,
+                        rank=rank,
+                        identity=self._get_doc_source(doc),
+                    )
+                )
+        return candidates
 
     def _get_cross_encoder(self) -> CrossEncoder:
         """Lazy-load the CrossEncoder model."""
@@ -1977,7 +2156,92 @@ class RAGAgent:
             "wiki_fingerprint": wiki_fingerprint,
             "chunk_strategy_version": self.WIKI_CHUNK_STRATEGY_VERSION,
         }
+        self._load_or_rebuild_bm25_index(
+            repo_dir,
+            doc_mode,
+            wiki_fingerprint,
+            child_docs,
+        )
         return vectorstores
+
+    def _load_or_rebuild_bm25_index(
+        self,
+        repo_dir: str,
+        doc_mode: str,
+        wiki_fingerprint: str,
+        child_docs: List[Document],
+    ) -> None:
+        self.repo_bm25_indexes.pop(repo_dir, None)
+        if not self.hybrid_retrieval_enabled:
+            self.repo_bm25_status[repo_dir] = "hybrid_disabled"
+            return
+
+        path = self._get_bm25_store_path(repo_dir, doc_mode, wiki_fingerprint)
+        expected_manifest = self._expected_bm25_manifest(
+            repo_dir, doc_mode, wiki_fingerprint, len(child_docs)
+        )
+        started = time.perf_counter()
+        miss_reason = ""
+
+        try:
+            self.repo_bm25_indexes[repo_dir] = WikiBM25Index.load(
+                path, expected_manifest
+            )
+            self.repo_bm25_status[repo_dir] = "ok"
+            return
+        except WikiBM25IndexMiss as exc:
+            miss_reason = str(exc) or type(exc).__name__
+            logger.info(
+                "rag_bm25_sidecar_miss repo=%s doc_mode=%s reason=%s "
+                "chunk_count=%s elapsed_ms=%s",
+                repo_dir,
+                doc_mode,
+                miss_reason,
+                len(child_docs),
+                round((time.perf_counter() - started) * 1000, 2),
+            )
+        except Exception as exc:
+            miss_reason = f"load_error:{type(exc).__name__}"
+            logger.warning(
+                "rag_bm25_sidecar_load_failed repo=%s doc_mode=%s reason=%s "
+                "chunk_count=%s elapsed_ms=%s",
+                repo_dir,
+                doc_mode,
+                miss_reason,
+                len(child_docs),
+                round((time.perf_counter() - started) * 1000, 2),
+            )
+
+        rebuild_started = time.perf_counter()
+        try:
+            index = WikiBM25Index.from_documents(
+                child_docs,
+                expected_manifest,
+                path_weight=self.bm25_path_weight,
+                title_weight=self.bm25_title_weight,
+            )
+            index.save(path)
+            self.repo_bm25_indexes[repo_dir] = index
+            self.repo_bm25_status[repo_dir] = "ok"
+            logger.info(
+                "rag_bm25_sidecar_rebuilt repo=%s doc_mode=%s reason=%s "
+                "chunk_count=%s elapsed_ms=%s",
+                repo_dir,
+                doc_mode,
+                miss_reason,
+                len(index.documents),
+                round((time.perf_counter() - rebuild_started) * 1000, 2),
+            )
+        except Exception as exc:
+            reason = f"rebuild_error:{type(exc).__name__}"
+            self.repo_bm25_status[repo_dir] = reason
+            logger.warning(
+                "rag_bm25_sidecar_failed repo=%s doc_mode=%s reason=%s " "exception=%s",
+                repo_dir,
+                doc_mode,
+                reason,
+                type(exc).__name__,
+            )
 
     def _stream_and_print(self, stream):
         """Process stream and print messages."""
