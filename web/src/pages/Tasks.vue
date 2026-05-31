@@ -127,6 +127,7 @@ import {
   type TaskStatus,
   type TaskSummary,
 } from '../utils/request'
+import { buildRepoDetailLocation } from '../utils/repoRoute'
 
 const router = useRouter()
 const filters: Array<TaskStatus | 'all'> = [
@@ -195,11 +196,15 @@ const openTask = (taskId: string) => {
 
 const openDocument = (task: TaskSummary) => {
   const req = task.request_snapshot.normalized_request
-  router.push({
-    name: 'RepoDetail',
-    params: { repoId: `${req.owner}_${req.repo}` },
-    query: { mode: req.doc_mode, platform: req.platform, source: 'history' },
-  })
+  router.push(
+    buildRepoDetailLocation({
+      owner: req.owner,
+      repo: req.repo,
+      mode: req.doc_mode,
+      platform: req.platform,
+      source: 'history',
+    })
+  )
 }
 
 const cancelTask = async (taskId: string) => {
@@ -241,16 +246,16 @@ onMounted(() => {
 }
 
 .tasks-container {
-  max-width: 1120px;
+  max-width: var(--page-max);
   margin: 0 auto;
-  padding: 80px 24px 40px;
+  padding: var(--controls-clearance) var(--page-pad-x) var(--space-10);
 }
 
 .tasks-header {
   display: flex;
   justify-content: space-between;
   align-items: flex-start;
-  gap: 16px;
+  gap: var(--space-4);
   margin-bottom: 18px;
 }
 
@@ -308,7 +313,7 @@ onMounted(() => {
 .filter-btn {
   height: 30px;
   padding: 0 12px;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   border: 1px solid var(--border-color);
   background: transparent;
   color: var(--text-color);
@@ -337,19 +342,17 @@ onMounted(() => {
   position: relative;
   display: flex;
   justify-content: space-between;
-  gap: 16px;
+  gap: var(--space-4);
   padding: 18px 22px 18px 26px;
   border: 1px solid var(--border-color);
-  border-radius: 14px;
+  border-radius: var(--radius-lg);
   background: var(--card-bg);
   overflow: hidden;
   transition:
     transform 0.2s ease,
     box-shadow 0.2s ease,
     border-color 0.2s ease;
-  box-shadow:
-    0 1px 2px rgba(0, 0, 0, 0.04),
-    0 4px 12px rgba(0, 0, 0, 0.04);
+  box-shadow: var(--shadow-card);
 }
 
 .task-card::before {
@@ -369,26 +372,24 @@ onMounted(() => {
 }
 
 .task-card.status-failed {
-  --accent-color: #ef4444;
+  --accent-color: var(--c-danger-accent);
 }
 .task-card.status-canceled {
-  --accent-color: #f59e0b;
+  --accent-color: var(--c-warn-accent);
 }
 .task-card.status-running,
 .task-card.status-queued,
 .task-card.status-canceling {
-  --accent-color: #3b82f6;
+  --accent-color: var(--c-info-accent);
 }
 .task-card.status-succeeded {
-  --accent-color: #22c55e;
+  --accent-color: var(--c-success-accent);
 }
 
 .task-card:hover {
   transform: translateY(-2px);
   border-color: rgba(0, 0, 0, 0.1);
-  box-shadow:
-    0 2px 4px rgba(0, 0, 0, 0.04),
-    0 12px 24px rgba(0, 0, 0, 0.08);
+  box-shadow: var(--shadow-card-hover);
 }
 
 .task-card:hover::before {
@@ -439,7 +440,7 @@ onMounted(() => {
   align-items: center;
   gap: 6px;
   border: 1px solid transparent;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   padding: 3px 10px 3px 8px;
   font-size: 11px;
   font-weight: 500;
@@ -461,9 +462,9 @@ onMounted(() => {
 .status-pill.running,
 .status-pill.queued,
 .status-pill.canceling {
-  color: #2563eb;
-  background: rgba(37, 99, 235, 0.1);
-  border-color: rgba(37, 99, 235, 0.18);
+  color: var(--c-info);
+  background: var(--c-info-soft);
+  border-color: var(--c-info-border);
 }
 
 .status-pill.running .status-dot,
@@ -473,21 +474,21 @@ onMounted(() => {
 }
 
 .status-pill.failed {
-  color: #dc2626;
-  background: rgba(220, 38, 38, 0.1);
-  border-color: rgba(220, 38, 38, 0.18);
+  color: var(--c-danger);
+  background: var(--c-danger-soft);
+  border-color: var(--c-danger-border);
 }
 
 .status-pill.canceled {
-  color: #b45309;
-  background: rgba(180, 83, 9, 0.1);
-  border-color: rgba(180, 83, 9, 0.18);
+  color: var(--c-warn);
+  background: var(--c-warn-soft);
+  border-color: var(--c-warn-border);
 }
 
 .status-pill.succeeded {
-  color: #15803d;
-  background: rgba(21, 128, 61, 0.1);
-  border-color: rgba(21, 128, 61, 0.18);
+  color: var(--c-success);
+  background: var(--c-success-soft);
+  border-color: var(--c-success-border);
 }
 
 @keyframes pulseDot {
@@ -504,7 +505,7 @@ onMounted(() => {
 
 .progress-track {
   height: 5px;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: var(--hover-bg);
   overflow: hidden;
   margin-bottom: 10px;
@@ -512,20 +513,20 @@ onMounted(() => {
 
 .progress-fill {
   height: 100%;
-  background: #3b82f6;
+  background: var(--c-info-accent);
   transition:
     width 0.3s ease,
     background-color 0.2s ease;
 }
 
 .task-card.status-failed .progress-fill {
-  background: #ef4444;
+  background: var(--c-danger-accent);
 }
 .task-card.status-canceled .progress-fill {
-  background: #f59e0b;
+  background: var(--c-warn-accent);
 }
 .task-card.status-succeeded .progress-fill {
-  background: #22c55e;
+  background: var(--c-success-accent);
 }
 .task-card.status-canceling .progress-fill {
   background: #94a3b8;
@@ -540,7 +541,7 @@ onMounted(() => {
 }
 
 .status-text.error {
-  color: #dc2626;
+  color: var(--c-danger);
 }
 
 @media (max-width: 640px) {

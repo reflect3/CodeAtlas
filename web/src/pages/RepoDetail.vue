@@ -12,13 +12,27 @@
     <div class="content-wrapper">
       <!-- Always render the original content, but dim it when chat is visible -->
       <div :class="[{ 'content-dim': chatVisible }, 'main-content']">
-        <TocSidebar
-          :sections="tocSections"
-          :selected-url="selectedUrl"
-          @item-click="handleItemClick"
-          @heading-click="handleHeadingClick"
-          @toggle="toggleItemExpand"
-        />
+        <!-- Narrow-screen TOC drawer toggle -->
+        <button
+          class="toc-drawer-toggle"
+          type="button"
+          @click="toggleToc"
+          :aria-expanded="tocOpen"
+          aria-label="Toggle file outline"
+        >
+          <i class="fas fa-bars"></i>
+        </button>
+        <!-- Backdrop closes the drawer on narrow screens -->
+        <div v-if="tocOpen" class="toc-backdrop" @click="closeToc"></div>
+        <div class="toc-pane" :class="{ 'toc-pane-open': tocOpen }">
+          <TocSidebar
+            :sections="tocSections"
+            :selected-url="selectedUrl"
+            @item-click="(item) => { handleItemClick(item); closeToc() }"
+            @heading-click="(item, id) => { handleHeadingClick(item, id); closeToc() }"
+            @toggle="toggleItemExpand"
+          />
+        </div>
 
         <DocContent
           ref="docContentRef"
@@ -126,6 +140,12 @@ import {
   type RagSource,
   type TaskDetail,
 } from '../utils/request'
+import {
+  buildRepoDetailLocation,
+  findRepoRouteSectionIndex,
+  hasRepoRouteQueryIdentity,
+  resolveRepoRoute,
+} from '../utils/repoRoute'
 import MarkdownIt from 'markdown-it'
 import anchor from 'markdown-it-anchor'
 import mermaid from 'mermaid'
@@ -171,10 +191,19 @@ interface StreamData {
 
 const route = useRoute()
 const router = useRouter()
+const initialRepoRoute = resolveRepoRoute(route.params.repoId, route.query)
 
-const repoId = ref<string>(typeof route.params.repoId === 'string' ? route.params.repoId : '')
+const repoId = ref<string>(initialRepoRoute.repoId)
 const placeholder = ref('Try to ask me...')
 const docContentRef = ref<InstanceType<typeof DocContent> | null>(null)
+// Additive: controls the TOC drawer on narrow viewports (Phase 4 responsive only).
+const tocOpen = ref(false)
+const toggleToc = () => {
+  tocOpen.value = !tocOpen.value
+}
+const closeToc = () => {
+  tocOpen.value = false
+}
 const docContent = ref('<p>Select a repository to view documentation.</p>')
 const tocSections = ref<TocSection[]>([])
 const query = ref('')
@@ -245,15 +274,11 @@ const generationMode = computed<'sub' | 'moe'>(() => {
 const openedFromHistory = computed(() => route.query.source === 'history')
 
 const owner = computed(() => {
-  if (!repoId.value) return ''
-  const parts = String(repoId.value).split('_')
-  return parts[0] || ''
+  return resolveRepoRoute(repoId.value, route.query).owner
 })
 
 const repoName = computed(() => {
-  if (!repoId.value) return ''
-  const parts = String(repoId.value).split('_')
-  return parts[1] || ''
+  return resolveRepoRoute(repoId.value, route.query).repo
 })
 
 const currentRepoName = computed(() => {
@@ -610,11 +635,8 @@ const scrollToHeading = async (id: string) => {
 const findSectionIndexById = (id: string, platform = repoPlatform.value) =>
   tocSections.value.findIndex((section) => section.id === id && section.platform === platform)
 
-const createSectionFromId = (id: string): TocSection | null => {
-  const separator = id.indexOf('_')
-  if (separator === -1) return null
-  const owner = id.slice(0, separator)
-  const repo = id.slice(separator + 1)
+const createSectionFromRoute = (resolved: { repoId: string; owner: string; repo: string }) => {
+  const { repoId: id, owner, repo } = resolved
   if (!owner || !repo) return null
   return {
     id,
@@ -1341,11 +1363,15 @@ const handleProgressActivate = async () => {
 
 const selectRepoById = (id: string, needUpdate = false) => {
   if (!id) return
-  let index = findSectionIndexById(id)
+  const resolved = resolveRepoRoute(id, route.query)
+  let index = findRepoRouteSectionIndex(tocSections.value, resolved, {
+    platform: repoPlatform.value,
+    allowLegacyIdFallback: !hasRepoRouteQueryIdentity(route.query),
+  })
   let section = index >= 0 ? tocSections.value[index] : undefined
 
   if (!section) {
-    const fallback = createSectionFromId(id)
+    const fallback = createSectionFromRoute(resolved)
     if (!fallback) return
     tocSections.value = [...tocSections.value, fallback]
     index = tocSections.value.length - 1
@@ -1361,10 +1387,17 @@ const selectRepoById = (id: string, needUpdate = false) => {
 let lastHandledRouteKey: string | null = null
 
 watch(
-  () => [route.params.repoId, route.query.platform, route.query.mode],
+  () => [
+    route.params.repoId,
+    route.query.owner,
+    route.query.repo,
+    route.query.platform,
+    route.query.mode,
+  ],
   ([newRepoId]) => {
-    const id = typeof newRepoId === 'string' ? newRepoId : ''
-    const routeKey = `${repoPlatform.value}:${generationMode.value}:${id}`
+    const resolved = resolveRepoRoute(newRepoId, route.query)
+    const id = resolved.repoId
+    const routeKey = `${repoPlatform.value}:${generationMode.value}:${resolved.owner}/${resolved.repo}:${id}`
     if (routeKey === lastHandledRouteKey) {
       repoId.value = id
       return
@@ -1410,7 +1443,8 @@ onMounted(async () => {
   // Initialize chat mode from route query on first load
   chatMode.value = generationMode.value === 'moe' ? 'smart' : 'fast'
 
-  const initialRouteKey = `${repoPlatform.value}:${generationMode.value}:${repoId.value}`
+  const resolved = resolveRepoRoute(route.params.repoId, route.query)
+  const initialRouteKey = `${repoPlatform.value}:${generationMode.value}:${resolved.owner}/${resolved.repo}:${repoId.value}`
   if (repoId.value && lastHandledRouteKey !== initialRouteKey) {
     lastHandledRouteKey = initialRouteKey
     selectRepoById(repoId.value)
@@ -1542,11 +1576,15 @@ const selectTitle = (si: number) => {
   const section = tocSections.value[si]
   if (!section) return
   if (route.params.repoId !== section.id || repoPlatform.value !== section.platform) {
-    router.replace({
-      name: 'RepoDetail',
-      params: { repoId: section.id },
-      query: { ...route.query, mode: generationMode.value, platform: section.platform },
-    })
+    router.replace(
+      buildRepoDetailLocation({
+        owner: section.owner,
+        repo: section.repo,
+        mode: generationMode.value,
+        platform: section.platform,
+        query: route.query,
+      })
+    )
     return
   }
   void loadDocumentation(section)
@@ -1615,7 +1653,7 @@ const openRepoInNewTab = () => {
 
 <style scoped>
 .repo-detail {
-  padding: 72px 20px 20px;
+  padding: var(--controls-clearance) var(--space-5) var(--space-5);
   box-sizing: border-box;
   height: 100vh;
   overflow: hidden;
@@ -1628,13 +1666,14 @@ const openRepoInNewTab = () => {
 
 .content-wrapper {
   display: flex;
-  gap: 24px;
+  gap: var(--space-6);
   align-items: stretch;
   flex: 1 1 auto;
   overflow: hidden;
   border-top: 1px solid var(--border-color);
-  margin-top: 8px;
-  max-width: 1340px;
+  margin-top: var(--space-2);
+  max-width: var(--reading-max);
+  width: 100%;
   margin-left: auto;
   margin-right: auto;
 }
@@ -1646,7 +1685,7 @@ const openRepoInNewTab = () => {
 
 .main-content {
   display: flex;
-  gap: 24px;
+  gap: var(--space-6);
   align-items: stretch;
   height: 100%;
   width: 100%;
@@ -1656,6 +1695,28 @@ const openRepoInNewTab = () => {
 .content-dim {
   opacity: 0;
   pointer-events: none;
+}
+
+/* TOC pane: flex child on desktop, slide-in drawer on narrow screens */
+.toc-pane {
+  flex: 0 0 clamp(240px, 22%, 300px);
+  min-width: 0;
+  display: flex;
+  height: 100%;
+}
+
+.toc-pane :deep(.toc) {
+  flex: 1 1 auto;
+  max-width: none;
+}
+
+/* Drawer toggle + backdrop are hidden on desktop */
+.toc-drawer-toggle {
+  display: none;
+}
+
+.toc-backdrop {
+  display: none;
 }
 
 .zoom-modal {
@@ -1804,5 +1865,71 @@ const openRepoInNewTab = () => {
 .slide-up-leave-to {
   transform: translateY(100%);
   opacity: 0;
+}
+
+/* ---- Phase 4: responsive graceful degradation ---- */
+@media (max-width: 960px) {
+  .repo-detail {
+    padding-left: var(--space-4);
+    padding-right: var(--space-4);
+  }
+
+  /* TOC becomes an off-canvas drawer; doc takes full width */
+  .toc-pane {
+    position: fixed;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    z-index: 1300;
+    width: min(320px, 85vw);
+    height: 100%;
+    background: var(--card-bg);
+    border-right: 1px solid var(--border-color);
+    box-shadow: var(--shadow-pop);
+    padding: var(--controls-clearance) 0 var(--space-4);
+    transform: translateX(-100%);
+    transition: transform 260ms cubic-bezier(0.2, 0.9, 0.2, 1);
+  }
+
+  .toc-pane.toc-pane-open {
+    transform: translateX(0);
+  }
+
+  .toc-pane :deep(.toc) {
+    height: 100%;
+    padding-top: var(--space-2);
+  }
+
+  .toc-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 1290;
+    background: rgba(0, 0, 0, 0.4);
+  }
+
+  .toc-drawer-toggle {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    position: fixed;
+    /* Left side: clear of the right-aligned TopControls pill (which spans
+       from right:24px and is ~132px wide) and left of RepoHeader (left:60px). */
+    top: 16px;
+    left: var(--space-4);
+    width: 40px;
+    height: 40px;
+    border-radius: var(--radius-pill);
+    background: var(--card-bg);
+    border: 1px solid var(--border-color);
+    box-shadow: var(--shadow-card);
+    color: var(--text-color);
+    cursor: pointer;
+    z-index: 1000;
+  }
+
+  .chat-bar {
+    width: min(720px, 94%);
+  }
 }
 </style>

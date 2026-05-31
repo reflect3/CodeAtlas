@@ -168,6 +168,7 @@ import {
   type BaseResponse,
   type TaskSummary,
 } from '../utils/request'
+import { buildRepoDetailLocation } from '../utils/repoRoute'
 
 type DocMode = 'sub' | 'moe'
 
@@ -413,11 +414,15 @@ const goDetail = (item: GroupedWikiItem) => {
 
 const openDocument = (item: GroupedWikiItem) => {
   if (!item.currentInfo) return
-  router.push({
-    name: 'RepoDetail',
-    params: { repoId: `${item.owner}_${item.repo}` },
-    query: { mode: item.selectedMode, platform: item.platform, source: 'history' },
-  })
+  router.push(
+    buildRepoDetailLocation({
+      owner: item.owner,
+      repo: item.repo,
+      mode: item.selectedMode,
+      platform: item.platform,
+      source: 'history',
+    })
+  )
 }
 
 const openTask = (taskId: string) => {
@@ -619,9 +624,9 @@ onMounted(() => {
 }
 
 .history-container {
-  max-width: 1280px;
+  max-width: var(--page-max);
   margin: 0 auto;
-  padding: 80px 24px 40px;
+  padding: var(--controls-clearance) var(--page-pad-x) var(--space-10);
 }
 
 .title {
@@ -661,6 +666,12 @@ onMounted(() => {
   gap: 20px;
 }
 
+@media (max-width: 480px) {
+  .grid {
+    grid-template-columns: 1fr;
+  }
+}
+
 @keyframes flyIn {
   from {
     opacity: 0;
@@ -676,7 +687,7 @@ onMounted(() => {
   position: relative;
   background: var(--card-bg);
   border: 1px solid var(--border-color);
-  border-radius: 14px;
+  border-radius: var(--radius-lg);
   padding: 20px 24px 20px 26px;
   display: flex;
   align-items: flex-start;
@@ -687,9 +698,7 @@ onMounted(() => {
     box-shadow 0.2s ease,
     border-color 0.2s ease,
     background 0.2s ease;
-  box-shadow:
-    0 1px 2px rgba(0, 0, 0, 0.04),
-    0 4px 12px rgba(0, 0, 0, 0.04);
+  box-shadow: var(--shadow-card);
   min-height: 120px;
   opacity: 0;
   animation: flyIn 0.4s ease-out forwards;
@@ -713,27 +722,25 @@ onMounted(() => {
 }
 
 .repo-card.status-failed {
-  --accent-color: #ef4444;
+  --accent-color: var(--c-danger-accent);
 }
 .repo-card.status-canceled {
-  --accent-color: #f59e0b;
+  --accent-color: var(--c-warn-accent);
 }
 .repo-card.status-running,
 .repo-card.status-queued,
 .repo-card.status-canceling {
-  --accent-color: #3b82f6;
+  --accent-color: var(--c-info-accent);
 }
 .repo-card.status-succeeded,
 .repo-card.status-published {
-  --accent-color: #22c55e;
+  --accent-color: var(--c-success-accent);
 }
 
 .repo-card:hover {
   transform: translateY(-2px);
   border-color: rgba(0, 0, 0, 0.1);
-  box-shadow:
-    0 2px 4px rgba(0, 0, 0, 0.04),
-    0 12px 24px rgba(0, 0, 0, 0.08);
+  box-shadow: var(--shadow-card-hover);
 }
 
 .repo-card:hover::before {
@@ -821,7 +828,7 @@ onMounted(() => {
   align-items: center;
   gap: 6px;
   border: 1px solid transparent;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   padding: 3px 10px 3px 8px;
   font-size: 11px;
   line-height: 1.2;
@@ -843,9 +850,9 @@ onMounted(() => {
 .history-status.running,
 .history-status.queued,
 .history-status.canceling {
-  color: #2563eb;
-  background: rgba(37, 99, 235, 0.1);
-  border-color: rgba(37, 99, 235, 0.18);
+  color: var(--c-info);
+  background: var(--c-info-soft);
+  border-color: var(--c-info-border);
 }
 
 .history-status.running .status-dot,
@@ -855,22 +862,22 @@ onMounted(() => {
 }
 
 .history-status.failed {
-  color: #dc2626;
-  background: rgba(220, 38, 38, 0.1);
-  border-color: rgba(220, 38, 38, 0.18);
+  color: var(--c-danger);
+  background: var(--c-danger-soft);
+  border-color: var(--c-danger-border);
 }
 
 .history-status.canceled {
-  color: #b45309;
-  background: rgba(180, 83, 9, 0.1);
-  border-color: rgba(180, 83, 9, 0.18);
+  color: var(--c-warn);
+  background: var(--c-warn-soft);
+  border-color: var(--c-warn-border);
 }
 
 .history-status.succeeded,
 .history-status.published {
-  color: #15803d;
-  background: rgba(21, 128, 61, 0.1);
-  border-color: rgba(21, 128, 61, 0.18);
+  color: var(--c-success);
+  background: var(--c-success-soft);
+  border-color: var(--c-success-border);
 }
 
 @keyframes pulseDot {
@@ -905,10 +912,10 @@ onMounted(() => {
   display: inline-flex;
   gap: 3px;
   background: var(--input-bg, rgba(0, 0, 0, 0.04));
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   padding: 3px;
   border: 1px solid var(--border-color);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+  box-shadow: var(--shadow-sm);
 }
 
 .placeholder-btn {
@@ -993,9 +1000,9 @@ onMounted(() => {
 }
 
 .delete-btn:hover:not(:disabled) {
-  color: #dc2626;
-  background: rgba(220, 38, 38, 0.08);
-  border-color: rgba(220, 38, 38, 0.35);
+  color: var(--c-danger);
+  background: var(--c-danger-soft);
+  border-color: var(--c-danger-border);
 }
 
 .delete-btn:disabled {
@@ -1037,10 +1044,10 @@ onMounted(() => {
   display: inline-flex;
   gap: 3px;
   background: var(--input-bg, rgba(0, 0, 0, 0.04));
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   padding: 3px;
   border: 1px solid var(--border-color);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+  box-shadow: var(--shadow-sm);
 }
 
 .mode-btn {
@@ -1110,8 +1117,8 @@ onMounted(() => {
   width: min(420px, 100%);
   background: var(--card-bg);
   border: 1px solid var(--border-color);
-  border-radius: 8px;
-  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.22);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-pop);
   padding: 22px;
   color: var(--text-color);
 }
@@ -1140,7 +1147,7 @@ onMounted(() => {
 .confirm-delete-btn {
   height: 34px;
   padding: 0 14px;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   font-size: 13px;
   font-weight: 600;
   cursor: pointer;
@@ -1156,8 +1163,8 @@ onMounted(() => {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  background: #dc2626;
-  border-color: #dc2626;
+  background: var(--c-danger);
+  border-color: var(--c-danger);
   color: white;
 }
 

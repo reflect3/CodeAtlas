@@ -21,6 +21,7 @@ import Header from '../components/Header.vue'
 import InputSection from '../components/InputSection.vue'
 import InfoCard from '../components/InfoCard.vue'
 import TopControls from '../components/TopControls.vue'
+import { buildRepoDetailLocation } from '../utils/repoRoute'
 
 const router = useRouter()
 const repoUrl = ref('')
@@ -69,11 +70,7 @@ const handleSubmit = async () => {
 
     // Navigate to RepoDetail page
     // RepoDetail will check for existing docs and generate if needed
-    router.push({
-      name: 'RepoDetail',
-      params: { repoId: `${owner}_${repo}` },
-      query: { mode: mode.value, platform },
-    })
+    router.push(buildRepoDetailLocation({ owner, repo, mode: mode.value, platform }))
   } catch (e) {
     console.error(e)
     alert('Error occurred')
@@ -97,7 +94,7 @@ const handleSubmit = async () => {
 .container {
   min-height: 100vh;
   background: var(--container-bg);
-  padding: 20px;
+  padding: var(--controls-clearance) var(--page-pad-x) var(--space-10);
   display: flex;
   flex-direction: column;
   align-items: center;

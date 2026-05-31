@@ -189,11 +189,11 @@ const handleToggle = (item: FileItem) => {
 
 <style scoped>
 .toc {
-  /* 固定目录列宽度 */
-  flex: 0 0 300px;
+  /* 弹性目录列宽度：窄屏收窄，宽屏不超过 300 */
+  flex: 0 0 clamp(240px, 22%, 300px);
   max-width: 300px;
-  min-width: 300px;
-  padding: 24px 16px 24px 16px;
+  min-width: 0;
+  padding: var(--space-6) var(--space-4);
   margin-bottom: 0;
   overflow: hidden; /* Changed to hidden to manage scroll in content */
   display: flex;
@@ -242,13 +242,23 @@ const handleToggle = (item: FileItem) => {
 .toc-content {
   flex: 1;
   overflow-y: auto;
-  /* Hide scrollbar */
-  scrollbar-width: none;
+  /* slim, theme-aware scrollbar */
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-color) transparent;
 }
 
 .toc-content::-webkit-scrollbar {
-  width: 0;
-  height: 0;
+  width: 8px;
+  height: 8px;
+}
+
+.toc-content::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.toc-content::-webkit-scrollbar-thumb {
+  background: var(--border-color);
+  border-radius: var(--radius-pill);
 }
 
 .toc nav {

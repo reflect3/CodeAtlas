@@ -16,11 +16,16 @@ import TaskCenterButton from './TaskCenterButton.vue'
 <style scoped>
 .top-controls {
   position: fixed;
-  top: 20px;
-  right: 20px;
+  top: 16px;
+  right: var(--page-pad-x, 24px);
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 2px;
+  padding: 4px;
+  background: var(--card-bg);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-pill);
+  box-shadow: var(--shadow-card);
   z-index: 1000;
 }
 </style>

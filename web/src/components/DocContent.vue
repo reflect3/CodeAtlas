@@ -141,17 +141,21 @@ defineExpose({
 }
 
 .doc {
-  /* 固定文档列宽度（包含左右 margin 和内边距） */
-  flex: 0 0 900px;
-  max-width: 900px;
-  border-left: 1px solid var(--border-color);
+  /* 弹性文档列：占据剩余空间 */
+  flex: 1 1 auto;
+  min-width: 0;
   min-height: 0;
-  margin: 24px 40px 0 0;
+  margin: var(--space-6) 0 0 0;
   position: relative;
   display: flex;
   flex-direction: column;
   overflow: hidden;
   height: calc(100% - 100px);
+  /* 卡片容器 */
+  background: var(--card-bg);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-card);
 }
 
 .doc-inner {
@@ -160,64 +164,76 @@ defineExpose({
   min-height: 0;
   overflow-y: auto;
   overflow-x: auto;
-  /* 左右内边距形成 markdown 内容与文档列边界之间的 margin */
-  padding: 0 40px 20px 40px;
+  /* 内边距形成 markdown 内容与卡片边界之间的留白 */
+  padding: var(--space-6) var(--space-10) var(--space-5) var(--space-10);
   background: transparent;
-  line-height: 1.3;
+  line-height: 1.7;
   /* preserve newlines inside v-html content and allow long words to wrap */
   /* white-space: pre-wrap; */
   white-space: normal;
   overflow-wrap: break-word;
   word-break: break-word;
-  scrollbar-width: none; /* Firefox */
+  /* slim, theme-aware scrollbar */
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-color) transparent;
 }
 
 .doc-inner::-webkit-scrollbar {
-  width: 0;
-  height: 0;
+  width: 8px;
+  height: 8px;
+}
+
+.doc-inner::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.doc-inner::-webkit-scrollbar-thumb {
+  background: var(--border-color);
+  border-radius: var(--radius-pill);
 }
 
 /* 限制 Markdown 实际内容宽度并居中显示 */
 .doc-inner :deep(*) {
-  max-width: 800px;
+  max-width: var(--reading-col);
   margin-left: auto;
   margin-right: auto;
 }
 
-/* 收紧 markdown 元素的上下间距，使版面更紧凑 */
+/* 标题/正文上下间距节奏 */
 .doc-inner :deep(h1),
 .doc-inner :deep(h2),
 .doc-inner :deep(h3),
 .doc-inner :deep(h4),
 .doc-inner :deep(h5),
 .doc-inner :deep(h6) {
-  margin-top: 1.1em;
-  margin-bottom: 0.45em;
+  margin-top: 1.6em;
+  margin-bottom: 0.6em;
+  line-height: 1.3;
   color: var(--title-color);
   font-weight: 600;
   border-bottom: 1px solid var(--border-color);
-  padding-bottom: 4px;
+  padding-bottom: 6px;
   text-align: left;
   letter-spacing: 0.4px;
 }
 
 .doc-inner :deep(p) {
-  margin-top: 0.15em;
-  margin-bottom: 0.35em;
+  margin-top: 0;
+  margin-bottom: 0.9em;
   font-size: 18px;
 }
 
 .doc-inner :deep(ul),
 .doc-inner :deep(ol) {
-  margin-top: 0.25em;
-  margin-bottom: 0.5em;
+  margin-top: 0.4em;
+  margin-bottom: 0.9em;
   padding-left: 1.5em;
   font-size: 16px;
 }
 
 .doc-inner :deep(li) {
-  margin-top: 0.05em;
-  margin-bottom: 0.05em;
+  margin-top: 0.2em;
+  margin-bottom: 0.2em;
   font-size: 16px;
 }
 
@@ -346,7 +362,7 @@ defineExpose({
   position: sticky;
   top: 0;
   z-index: 20;
-  background: var(--container-bg);
+  background: var(--card-bg);
   padding: 10px 20px;
   margin-bottom: 10px;
   font-size: 20px;
@@ -357,11 +373,11 @@ defineExpose({
 }
 .fade-top {
   top: 0;
-  background: linear-gradient(to bottom, var(--container-bg), transparent);
+  background: linear-gradient(to bottom, var(--card-bg), transparent);
 }
 
 .fade-bottom {
   bottom: 0;
-  background: linear-gradient(to top, var(--container-bg), transparent);
+  background: linear-gradient(to top, var(--card-bg), transparent);
 }
 </style>

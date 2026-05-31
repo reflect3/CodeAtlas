@@ -21,6 +21,61 @@
   --subcard-bg: #9bd6ef;
   --shadow-color: rgba(0, 0, 0, 0.1);
   --focus-color: rgba(0, 0, 0, 0.2);
+
+  /* === Design tokens (added in layout-consistency pass) === */
+  /* Spacing scale (8px base) */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+
+  /* Radius scale */
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 14px;
+  --radius-pill: 999px;
+
+  /* Elevation */
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.04);
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.04), 0 4px 12px rgba(0, 0, 0, 0.04);
+  --shadow-card-hover: 0 2px 4px rgba(0, 0, 0, 0.04), 0 12px 24px rgba(0, 0, 0, 0.08);
+  --shadow-pop: 0 4px 16px rgba(0, 0, 0, 0.12);
+
+  /* Layout */
+  --page-max: 1200px;
+  --page-pad-x: 24px;
+  --controls-clearance: 80px;
+  --reading-max: 1280px;
+  --reading-col: 820px;
+
+  /* Type scale */
+  --fs-h1: 24px;
+  --fs-h2: 16px;
+  --fs-body: 14px;
+  --fs-sm: 13px;
+  --fs-xs: 12px;
+
+  /* Status palette: solid / soft-bg / soft-border / accent */
+  --c-info: #2563eb;
+  --c-info-soft: rgba(37, 99, 235, 0.1);
+  --c-info-border: rgba(37, 99, 235, 0.18);
+  --c-info-accent: #3b82f6;
+  --c-danger: #dc2626;
+  --c-danger-soft: rgba(220, 38, 38, 0.1);
+  --c-danger-border: rgba(220, 38, 38, 0.18);
+  --c-danger-accent: #ef4444;
+  --c-warn: #b45309;
+  --c-warn-soft: rgba(180, 83, 9, 0.1);
+  --c-warn-border: rgba(180, 83, 9, 0.18);
+  --c-warn-accent: #f59e0b;
+  --c-success: #15803d;
+  --c-success-soft: rgba(21, 128, 61, 0.1);
+  --c-success-border: rgba(21, 128, 61, 0.18);
+  --c-success-accent: #22c55e;
 }
 
 .dark {
@@ -40,6 +95,30 @@
   --subcard-bg: #145c72;
   --shadow-color: rgba(0, 0, 0, 0.3);
   --focus-color: rgba(255, 255, 255, 0.2);
+
+  /* Elevation (dark) */
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.4), 0 4px 12px rgba(0, 0, 0, 0.3);
+  --shadow-card-hover: 0 2px 4px rgba(0, 0, 0, 0.45), 0 12px 24px rgba(0, 0, 0, 0.5);
+  --shadow-pop: 0 4px 16px rgba(0, 0, 0, 0.55);
+
+  /* Status palette (dark): lift text/border for contrast on dark bg */
+  --c-info: #60a5fa;
+  --c-info-soft: rgba(96, 165, 250, 0.14);
+  --c-info-border: rgba(96, 165, 250, 0.26);
+  --c-info-accent: #3b82f6;
+  --c-danger: #f87171;
+  --c-danger-soft: rgba(248, 113, 113, 0.14);
+  --c-danger-border: rgba(248, 113, 113, 0.26);
+  --c-danger-accent: #ef4444;
+  --c-warn: #fbbf24;
+  --c-warn-soft: rgba(251, 191, 36, 0.14);
+  --c-warn-border: rgba(251, 191, 36, 0.26);
+  --c-warn-accent: #f59e0b;
+  --c-success: #4ade80;
+  --c-success-soft: rgba(74, 222, 128, 0.14);
+  --c-success-border: rgba(74, 222, 128, 0.26);
+  --c-success-accent: #22c55e;
 }
 
 body {
@@ -84,4 +163,21 @@ body,
     opacity: 1;
     transform: translateY(0);
   }
+}
+
+/* === Shared page shell (added in layout-consistency pass) === */
+/* Opt-in helpers so every non-reading page shares the same top clearance,
+   horizontal padding, and max content width built from the design tokens. */
+.app-page {
+  min-height: 100vh;
+  padding-top: var(--controls-clearance);
+  padding-left: var(--page-pad-x);
+  padding-right: var(--page-pad-x);
+  box-sizing: border-box;
+}
+
+.app-container {
+  width: 100%;
+  max-width: var(--page-max);
+  margin: 0 auto;
 }

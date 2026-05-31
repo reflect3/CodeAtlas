@@ -132,6 +132,7 @@ import {
   type GenerationTaskEvent,
   type TaskDetail,
 } from '../utils/request'
+import { buildRepoDetailLocation } from '../utils/repoRoute'
 
 const route = useRoute()
 const router = useRouter()
@@ -408,11 +409,15 @@ const retryTask = async () => {
 const openDocument = () => {
   const req = task.value?.request_snapshot.normalized_request
   if (!req) return
-  router.push({
-    name: 'RepoDetail',
-    params: { repoId: `${req.owner}_${req.repo}` },
-    query: { mode: req.doc_mode, platform: req.platform, source: 'history' },
-  })
+  router.push(
+    buildRepoDetailLocation({
+      owner: req.owner,
+      repo: req.repo,
+      mode: req.doc_mode,
+      platform: req.platform,
+      source: 'history',
+    })
+  )
 }
 
 const goTasks = () => {
@@ -450,9 +455,9 @@ onUnmounted(() => {
 }
 
 .task-detail-container {
-  max-width: 1180px;
+  max-width: var(--page-max);
   margin: 0 auto;
-  padding: 80px 24px 40px;
+  padding: var(--controls-clearance) var(--page-pad-x) var(--space-10);
 }
 
 .detail-header,
@@ -461,7 +466,7 @@ onUnmounted(() => {
 .panel header,
 .actions {
   display: flex;
-  gap: 14px;
+  gap: var(--space-4);
 }
 
 .detail-header {
@@ -495,7 +500,7 @@ onUnmounted(() => {
 .action-btn,
 .primary-btn {
   height: 36px;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   border: 1px solid var(--border-color);
   background: var(--card-bg);
   color: var(--text-color);
@@ -519,8 +524,8 @@ onUnmounted(() => {
 }
 
 .primary-btn {
-  background: #2563eb;
-  border-color: #2563eb;
+  background: var(--c-info);
+  border-color: var(--c-info);
   color: #fff;
 }
 
@@ -549,7 +554,7 @@ onUnmounted(() => {
   align-items: center;
   gap: 6px;
   border: 1px solid transparent;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   padding: 4px 11px 4px 9px;
   font-size: 12px;
   font-weight: 500;
@@ -571,9 +576,9 @@ onUnmounted(() => {
 .status-pill.running,
 .status-pill.queued,
 .status-pill.canceling {
-  color: #2563eb;
-  background: rgba(37, 99, 235, 0.1);
-  border-color: rgba(37, 99, 235, 0.18);
+  color: var(--c-info);
+  background: var(--c-info-soft);
+  border-color: var(--c-info-border);
 }
 
 .status-pill.running .status-dot,
@@ -583,21 +588,21 @@ onUnmounted(() => {
 }
 
 .status-pill.failed {
-  color: #dc2626;
-  background: rgba(220, 38, 38, 0.1);
-  border-color: rgba(220, 38, 38, 0.18);
+  color: var(--c-danger);
+  background: var(--c-danger-soft);
+  border-color: var(--c-danger-border);
 }
 
 .status-pill.canceled {
-  color: #b45309;
-  background: rgba(180, 83, 9, 0.1);
-  border-color: rgba(180, 83, 9, 0.18);
+  color: var(--c-warn);
+  background: var(--c-warn-soft);
+  border-color: var(--c-warn-border);
 }
 
 .status-pill.succeeded {
-  color: #15803d;
-  background: rgba(21, 128, 61, 0.1);
-  border-color: rgba(21, 128, 61, 0.18);
+  color: var(--c-success);
+  background: var(--c-success-soft);
+  border-color: var(--c-success-border);
 }
 
 @keyframes pulseDot {
@@ -616,9 +621,9 @@ onUnmounted(() => {
 .panel {
   background: var(--card-bg);
   border: 1px solid var(--border-color);
-  border-radius: 12px;
+  border-radius: var(--radius-md);
   padding: 18px 20px;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+  box-shadow: var(--shadow-sm);
 }
 
 .overview {
@@ -642,18 +647,18 @@ onUnmounted(() => {
 }
 
 .overview.status-failed {
-  --accent-color: #ef4444;
+  --accent-color: var(--c-danger-accent);
 }
 .overview.status-canceled {
-  --accent-color: #f59e0b;
+  --accent-color: var(--c-warn-accent);
 }
 .overview.status-running,
 .overview.status-queued,
 .overview.status-canceling {
-  --accent-color: #3b82f6;
+  --accent-color: var(--c-info-accent);
 }
 .overview.status-succeeded {
-  --accent-color: #22c55e;
+  --accent-color: var(--c-success-accent);
 }
 
 .overview-main {
@@ -671,7 +676,7 @@ onUnmounted(() => {
 
 .progress-track {
   height: 6px;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: var(--hover-bg);
   overflow: hidden;
   margin: 10px 0;
@@ -679,20 +684,20 @@ onUnmounted(() => {
 
 .progress-fill {
   height: 100%;
-  background: #3b82f6;
+  background: var(--c-info-accent);
   transition:
     width 0.3s ease,
     background-color 0.2s ease;
 }
 
 .overview.status-failed .progress-fill {
-  background: #ef4444;
+  background: var(--c-danger-accent);
 }
 .overview.status-canceled .progress-fill {
-  background: #f59e0b;
+  background: var(--c-warn-accent);
 }
 .overview.status-succeeded .progress-fill {
-  background: #22c55e;
+  background: var(--c-success-accent);
 }
 .overview.status-canceling .progress-fill {
   background: #94a3b8;
@@ -756,7 +761,7 @@ onUnmounted(() => {
 }
 
 .notice.error {
-  color: #dc2626;
+  color: var(--c-danger);
 }
 
 @media (max-width: 760px) {
