@@ -105,6 +105,21 @@ class GlobalConfig:
         self.GIT_PLATFORM = os.getenv("GIT_PLATFORM", "github").lower()
         self.LLM_PLATFORM = os.getenv("LLM_PLATFORM", "ollama").lower()
         self.EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "gemini-embedding-2")
+        self.GEMINI_EMBEDDING_2_BATCH_SIZE = self._env_int(
+            "GEMINI_EMBEDDING_2_BATCH_SIZE", 16
+        )
+        self.GEMINI_EMBEDDING_2_BATCH_DELAY_SECONDS = self._env_float(
+            "GEMINI_EMBEDDING_2_BATCH_DELAY_SECONDS", 0.5
+        )
+        self.GEMINI_EMBEDDING_2_MAX_RETRIES = self._env_int(
+            "GEMINI_EMBEDDING_2_MAX_RETRIES", 5
+        )
+        self.GEMINI_EMBEDDING_2_RETRY_INITIAL_DELAY_SECONDS = self._env_float(
+            "GEMINI_EMBEDDING_2_RETRY_INITIAL_DELAY_SECONDS", 2.0
+        )
+        self.GEMINI_EMBEDDING_2_RETRY_MAX_DELAY_SECONDS = self._env_float(
+            "GEMINI_EMBEDDING_2_RETRY_MAX_DELAY_SECONDS", 30.0
+        )
         self.RERANK_MODEL = os.getenv(
             "RERANK_MODEL", "cross-encoder/ms-marco-MiniLM-L-6-v2"
         )
