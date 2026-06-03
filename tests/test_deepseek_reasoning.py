@@ -106,6 +106,9 @@ def test_rag_stream_surfaces_deepseek_reasoning_chunks(monkeypatch):
                 "source_search_needed": False,
                 "source_search_context": "",
                 "source_search_status": "not_run",
+                "query_analysis_status": "not_run",
+                "query_analysis_reason": "",
+                "query_analysis_source_search_terms": [],
             }
         )
     )

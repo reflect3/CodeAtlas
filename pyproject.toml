@@ -24,11 +24,11 @@ dependencies = [
     "tree-sitter-java>=0.23.5",
     "tree-sitter-rust>=0.24.0",
     "tree-sitter-c>=0.24.1",
-    "langchain-community>=0.3.31",
+    "langchain-community>=0.3.31,<0.4.0",
     "langchain-huggingface>=0.3.1",
     "sentence-transformers>=5.1.2",
     "langchain-chroma>=0.2.0",
-    "unstructured[md]>=0.18.15",
+    "unstructured[md]>=0.18.18,<0.18.19",
     # backend
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.32.0",

@@ -4,7 +4,12 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.api.rag import get_rag_service, router as rag_router
-from app.models.rag import RAGAnswerData, RAGSource, RAGStreamStepData
+from app.models.rag import (
+    RAGAnswerData,
+    RAGCodeReference,
+    RAGSource,
+    RAGStreamStepData,
+)
 from app.services.rag_service import RAGBusinessError
 
 
@@ -31,6 +36,16 @@ class FakeRAGService:
                     doc_mode="sub",
                 )
             ],
+            code_references=[
+                RAGCodeReference(
+                    id="C1",
+                    path="app/main.py",
+                    start_line=1,
+                    end_line=2,
+                    symbol="main",
+                    kind="function",
+                )
+            ],
         )
 
     def stream(self, request):
@@ -51,6 +66,16 @@ class FakeRAGService:
                     path="README.md",
                     url="/wikis/sub/github_owner_repo/README.md",
                     doc_mode="sub",
+                )
+            ],
+            code_references=[
+                RAGCodeReference(
+                    id="C1",
+                    path="app/main.py",
+                    start_line=1,
+                    end_line=2,
+                    symbol="main",
+                    kind="function",
                 )
             ],
         )
@@ -87,6 +112,8 @@ def test_rag_ask_returns_references_and_request_fields():
     assert payload["code"] == 200
     assert payload["data"]["thinking"] == "I checked the retrieved README first."
     assert payload["data"]["references"][0]["path"] == "README.md"
+    assert payload["data"]["code_references"][0]["path"] == "app/main.py"
+    assert "secret snippet" not in json.dumps(payload["data"], ensure_ascii=False)
     request = service.ask_requests[0]
     assert request.mode == "cite"
     assert request.doc_mode == "sub"
@@ -151,3 +178,5 @@ def test_rag_stream_success_includes_references():
         events[-1]["data"]["thinking_delta"] == "I checked the retrieved README first."
     )
     assert events[-1]["data"]["references"][0]["id"] == "S1"
+    assert events[-1]["data"]["code_references"][0]["id"] == "C1"
+    assert "secret snippet" not in json.dumps(events[-1]["data"], ensure_ascii=False)

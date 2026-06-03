@@ -7,6 +7,7 @@ from agents.embeddings import (
     GeminiEmbedding2Embeddings,
     create_embeddings,
 )
+from config import GlobalConfig
 
 
 class FakePart:
@@ -42,28 +43,39 @@ class FakeResponse:
 
 
 class FakeProviderError(Exception):
-    def __init__(self, message, code=None, response=None):
+    def __init__(self, message, code=None, response=None, status=None):
         super().__init__(message)
         self.code = code
         self.response = response
+        self.status = status
 
 
 class FakeModels:
-    def __init__(self):
+    def __init__(self, label=None, call_log=None):
         self.calls = []
+        self.label = label
+        self.call_log = call_log
 
-    def embed_content(self, **kwargs):
+    def _record_call(self, kwargs):
         self.calls.append(kwargs)
+        if self.call_log is not None:
+            self.call_log.append(self.label)
+
+    def _build_result(self, kwargs):
         embeddings = [
             FakeEmbedding([float(index), float(index + 1)])
             for index, _ in enumerate(kwargs["contents"])
         ]
         return FakeResult(embeddings)
 
+    def embed_content(self, **kwargs):
+        self._record_call(kwargs)
+        return self._build_result(kwargs)
+
 
 class FakeClient:
-    def __init__(self):
-        self.models = FakeModels()
+    def __init__(self, label=None, call_log=None):
+        self.models = FakeModels(label=label, call_log=call_log)
 
 
 class GeminiEmbedding2EmbeddingsTest(unittest.TestCase):
@@ -146,6 +158,231 @@ class GeminiEmbedding2EmbeddingsTest(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "GOOGLE_API_KEY"):
             GeminiEmbedding2Embeddings(api_key="your_google_api_key_here")
+
+    def test_config_parses_google_api_keys_csv(self):
+        with patch.dict(
+            "os.environ",
+            {
+                "LLM_PLATFORM": "ollama",
+                "GOOGLE_API_KEY": "single-key-fallback",
+                "GOOGLE_API_KEYS": " project-a, project-b ,, project-c ",
+            },
+            clear=True,
+        ):
+            config = GlobalConfig()
+
+        self.assertEqual(config.GOOGLE_API_KEY, "single-key-fallback")
+        self.assertEqual(
+            config.GOOGLE_API_KEYS,
+            ["project-a", "project-b", "project-c"],
+        )
+
+    def test_project_quota_pool_keys_take_precedence_over_single_fallback(self):
+        created_keys = []
+
+        def create_client(key):
+            created_keys.append(key)
+            return FakeClient()
+
+        GeminiEmbedding2Embeddings(
+            api_key="single-key-fallback",
+            api_keys=[" project-a ", "", "your_google_api_key_here", "project-b"],
+            client_factory=create_client,
+            types_module=FakeTypes,
+        )
+
+        self.assertEqual(created_keys, ["project-a", "project-b"])
+
+    def test_single_google_api_key_is_fallback_when_project_pool_empty(self):
+        created_keys = []
+
+        def create_client(key):
+            created_keys.append(key)
+            return FakeClient()
+
+        GeminiEmbedding2Embeddings(
+            api_key="single-key-fallback",
+            api_keys=[],
+            client_factory=create_client,
+            types_module=FakeTypes,
+        )
+
+        self.assertEqual(created_keys, ["single-key-fallback"])
+
+    def test_round_robins_batches_across_project_quota_pool(self):
+        call_log = []
+        clients = {
+            "project-a": FakeClient(label="project-a", call_log=call_log),
+            "project-b": FakeClient(label="project-b", call_log=call_log),
+        }
+
+        embeddings = GeminiEmbedding2Embeddings(
+            api_key="single-key-fallback",
+            api_keys=["project-a", "project-b"],
+            client_factory=clients.__getitem__,
+            types_module=FakeTypes,
+            batch_size=1,
+            batch_delay_seconds=0,
+        )
+
+        vectors = embeddings.embed_documents(["first", "second", "third"])
+
+        self.assertEqual(vectors, [[0.0, 1.0], [0.0, 1.0], [0.0, 1.0]])
+        self.assertEqual(call_log, ["project-a", "project-b", "project-a"])
+
+    def test_quota_error_cools_project_and_tries_next_available_project(self):
+        class ResourceExhaustedModels(FakeModels):
+            def embed_content(self, **kwargs):
+                self._record_call(kwargs)
+                raise FakeProviderError(
+                    "quota exhausted",
+                    status="RESOURCE_EXHAUSTED",
+                )
+
+        call_log = []
+        sleep_calls = []
+        project_a = FakeClient(label="project-a", call_log=call_log)
+        project_a.models = ResourceExhaustedModels(
+            label="project-a",
+            call_log=call_log,
+        )
+        project_b = FakeClient(label="project-b", call_log=call_log)
+        clients = {"project-a": project_a, "project-b": project_b}
+        embeddings = GeminiEmbedding2Embeddings(
+            api_keys=["project-a", "project-b"],
+            client_factory=clients.__getitem__,
+            types_module=FakeTypes,
+            batch_delay_seconds=0,
+            retry_initial_delay_seconds=10,
+            sleep_func=sleep_calls.append,
+            time_func=lambda: 0.0,
+        )
+
+        vectors = embeddings.embed_documents(["first doc"])
+
+        self.assertEqual(vectors, [[0.0, 1.0]])
+        self.assertEqual(call_log, ["project-a", "project-b"])
+        self.assertEqual(sleep_calls, [])
+
+    def test_all_projects_limited_uses_backoff_before_retry(self):
+        class QuotaOnceModels(FakeModels):
+            def __init__(self, label=None, call_log=None):
+                super().__init__(label=label, call_log=call_log)
+                self.failures_remaining = 1
+
+            def embed_content(self, **kwargs):
+                self._record_call(kwargs)
+                if self.failures_remaining:
+                    self.failures_remaining -= 1
+                    raise FakeProviderError("Too Many Requests", code=429)
+                return self._build_result(kwargs)
+
+        current_time = 0.0
+        sleep_calls = []
+
+        def sleep(seconds):
+            nonlocal current_time
+            sleep_calls.append(seconds)
+            current_time += seconds
+
+        call_log = []
+        project_a = FakeClient(label="project-a", call_log=call_log)
+        project_a.models = QuotaOnceModels(label="project-a", call_log=call_log)
+        project_b = FakeClient(label="project-b", call_log=call_log)
+        project_b.models = QuotaOnceModels(label="project-b", call_log=call_log)
+        clients = {"project-a": project_a, "project-b": project_b}
+        embeddings = GeminiEmbedding2Embeddings(
+            api_keys=["project-a", "project-b"],
+            client_factory=clients.__getitem__,
+            types_module=FakeTypes,
+            batch_delay_seconds=0,
+            max_retries=2,
+            retry_initial_delay_seconds=1,
+            retry_max_delay_seconds=10,
+            sleep_func=sleep,
+            time_func=lambda: current_time,
+        )
+
+        vectors = embeddings.embed_documents(["first doc"])
+
+        self.assertEqual(vectors, [[0.0, 1.0]])
+        self.assertEqual(sleep_calls, [1.0])
+        self.assertEqual(call_log, ["project-a", "project-b", "project-a"])
+
+    def test_persistent_zero_delay_quota_errors_are_bounded_by_retry_budget(self):
+        class AlwaysQuotaModels(FakeModels):
+            def embed_content(self, **kwargs):
+                self._record_call(kwargs)
+                raise FakeProviderError(
+                    "Too Many Requests",
+                    response=FakeResponse(
+                        status_code=429,
+                        headers={"Retry-After": "0"},
+                    ),
+                )
+
+        call_log = []
+        sleep_calls = []
+        project_a = FakeClient(label="project-a", call_log=call_log)
+        project_a.models = AlwaysQuotaModels(label="project-a", call_log=call_log)
+        project_b = FakeClient(label="project-b", call_log=call_log)
+        project_b.models = AlwaysQuotaModels(label="project-b", call_log=call_log)
+        clients = {"project-a": project_a, "project-b": project_b}
+        embeddings = GeminiEmbedding2Embeddings(
+            api_keys=["project-a", "project-b"],
+            client_factory=clients.__getitem__,
+            types_module=FakeTypes,
+            batch_delay_seconds=0,
+            max_retries=2,
+            retry_initial_delay_seconds=0,
+            retry_max_delay_seconds=0,
+            sleep_func=sleep_calls.append,
+            time_func=lambda: 0.0,
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "after 3 attempt"):
+            embeddings.embed_documents(["first doc"])
+
+        self.assertEqual(
+            call_log,
+            [
+                "project-a",
+                "project-b",
+                "project-a",
+                "project-b",
+                "project-a",
+                "project-b",
+            ],
+        )
+        self.assertEqual(sleep_calls, [])
+
+    def test_bad_request_does_not_rotate_project_quota_pool(self):
+        class BadRequestModels(FakeModels):
+            def embed_content(self, **kwargs):
+                self._record_call(kwargs)
+                raise FakeProviderError("Bad Request", code=400)
+
+        sleep_calls = []
+        call_log = []
+        project_a = FakeClient(label="project-a", call_log=call_log)
+        project_a.models = BadRequestModels(label="project-a", call_log=call_log)
+        project_b = FakeClient(label="project-b", call_log=call_log)
+        clients = {"project-a": project_a, "project-b": project_b}
+        embeddings = GeminiEmbedding2Embeddings(
+            api_keys=["project-a", "project-b"],
+            client_factory=clients.__getitem__,
+            types_module=FakeTypes,
+            batch_delay_seconds=0,
+            max_retries=2,
+            sleep_func=sleep_calls.append,
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "batch 0:1 of 1"):
+            embeddings.embed_documents(["first doc"])
+
+        self.assertEqual(call_log, ["project-a"])
+        self.assertEqual(project_b.models.calls, [])
+        self.assertEqual(sleep_calls, [])
 
     def test_rejects_mismatched_response_count(self):
         class MismatchedModels(FakeModels):
@@ -321,6 +558,7 @@ class GeminiEmbedding2EmbeddingsTest(unittest.TestCase):
                 self,
                 model,
                 api_key,
+                api_keys,
                 batch_size,
                 batch_delay_seconds,
                 max_retries,
@@ -329,6 +567,7 @@ class GeminiEmbedding2EmbeddingsTest(unittest.TestCase):
             ):
                 created["model"] = model
                 created["api_key"] = api_key
+                created["api_keys"] = api_keys
                 created["batch_size"] = batch_size
                 created["batch_delay_seconds"] = batch_delay_seconds
                 created["max_retries"] = max_retries
@@ -341,6 +580,10 @@ class GeminiEmbedding2EmbeddingsTest(unittest.TestCase):
                 FakeGeminiEmbeddings,
             ),
             patch("agents.embeddings.CONFIG.GOOGLE_API_KEY", "test-google-key"),
+            patch(
+                "agents.embeddings.CONFIG.GOOGLE_API_KEYS",
+                ["project-a", "project-b"],
+            ),
             patch("agents.embeddings.CONFIG.GEMINI_EMBEDDING_2_BATCH_SIZE", 7),
             patch(
                 "agents.embeddings.CONFIG.GEMINI_EMBEDDING_2_BATCH_DELAY_SECONDS",
@@ -364,6 +607,7 @@ class GeminiEmbedding2EmbeddingsTest(unittest.TestCase):
             {
                 "model": "gemini-embedding-2",
                 "api_key": "test-google-key",
+                "api_keys": ["project-a", "project-b"],
                 "batch_size": 7,
                 "batch_delay_seconds": 0.25,
                 "max_retries": 4,

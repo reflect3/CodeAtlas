@@ -7,7 +7,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Callable, Iterable, List, Optional, Sequence
 
-from agents.rag_agent import RAGAgent, RAGAgentError
+from agents.rag_agent import RAGAgent, RAGAgentError, SourceCandidateCacheKey
 from app.models.agents import FileInfo
 from app.models.rag import (
     RAGAnswerData,
@@ -26,6 +26,9 @@ class RAGPreparedRepo:
     repo_artifact_dir: str
     repo_name: str
     source_repo_path: Optional[str]
+    source_candidate_cache_key: SourceCandidateCacheKey
+    source_repo_branch: str
+    source_repo_commit: str
     history_messages: List[RAGChatMessage]
     thread_id: str
 
@@ -363,6 +366,9 @@ class RAGService:
             keep_artifact_dir=repo_artifact_dir,
             keep_fingerprint=index_fingerprint,
         )
+        source_repo_path = self._resolve_source_repo_path(
+            platform, request.owner, request.repo
+        )
 
         with self._cache_guard:
             cached = self._agents.get(cache_key)
@@ -398,14 +404,32 @@ class RAGService:
                         self._agents[cache_key] = cached
                 agent = cached
 
+        source_candidate_cache_key: SourceCandidateCacheKey = ("", "", "")
+        if hasattr(agent, "prepare_source_candidate_terms_with_key"):
+            source_candidate_cache_key, _ = (
+                agent.prepare_source_candidate_terms_with_key(
+                    repo_artifact_dir, source_repo_path
+                )
+            )
+        elif hasattr(agent, "prepare_source_candidate_terms"):
+            agent.prepare_source_candidate_terms(repo_artifact_dir, source_repo_path)
+
+        source_repo_branch = ""
+        source_repo_commit = ""
+        if hasattr(agent, "_source_repo_revision"):
+            source_repo_branch, source_repo_commit = agent._source_repo_revision(
+                source_repo_path
+            )
+
         thread_id = self._build_thread_id(platform, doc_mode, repo_artifact_dir)
         return RAGPreparedRepo(
             agent=agent,
             repo_artifact_dir=repo_artifact_dir,
             repo_name=self._get_repo_name(request),
-            source_repo_path=self._resolve_source_repo_path(
-                platform, request.owner, request.repo
-            ),
+            source_repo_path=source_repo_path,
+            source_candidate_cache_key=source_candidate_cache_key,
+            source_repo_branch=source_repo_branch,
+            source_repo_commit=source_repo_commit,
             history_messages=self._normalize_history(request.history),
             thread_id=thread_id,
         )
@@ -418,6 +442,9 @@ class RAGService:
                 prepared.repo_name,
                 prepared.repo_artifact_dir,
                 source_repo_path=prepared.source_repo_path,
+                source_candidate_cache_key=prepared.source_candidate_cache_key,
+                source_repo_branch=prepared.source_repo_branch,
+                source_repo_commit=prepared.source_repo_commit,
                 history_messages=prepared.history_messages,
                 thread_id=prepared.thread_id,
             )
@@ -436,6 +463,9 @@ class RAGService:
                 prepared.repo_name,
                 prepared.repo_artifact_dir,
                 source_repo_path=prepared.source_repo_path,
+                source_candidate_cache_key=prepared.source_candidate_cache_key,
+                source_repo_branch=prepared.source_repo_branch,
+                source_repo_commit=prepared.source_repo_commit,
                 history_messages=prepared.history_messages,
                 thread_id=prepared.thread_id,
             )

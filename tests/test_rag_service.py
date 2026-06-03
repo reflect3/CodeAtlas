@@ -2,16 +2,32 @@ import logging
 import os
 import re
 import shutil
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from langchain_core.documents import Document
+from langchain_core.messages import AIMessage, AIMessageChunk
 
 from agents.rag_bm25 import WikiBM25Index
 from agents.rag_agent import RAGAgent, RAGAgentError, RetrievalCandidate
 from app.models.rag import RAGAnswerData, RAGQueryRequest, RAGSource, RAGStreamStepData
 from app.services.agent_service import AgentService
 from app.services.rag_service import RAGBusinessError, RAGService
+
+
+def dense_candidate(
+    doc: Document, score: float, rank: int, round_num: int = 0
+) -> RetrievalCandidate:
+    return RetrievalCandidate(
+        document=doc,
+        raw_score=score,
+        retriever="dense",
+        round_num=round_num,
+        rank=rank,
+        identity=RAGAgent._get_doc_source(doc),
+    )
 
 
 class FakeRAGAgent:
@@ -24,6 +40,7 @@ class FakeRAGAgent:
         self.asked = []
         self.streamed = []
         self.source_files = []
+        self.candidate_prepared = []
         FakeRAGAgent.instances.append(self)
 
     def init_repo(
@@ -49,6 +66,21 @@ class FakeRAGAgent:
             }
         )
 
+    def prepare_source_candidate_terms_with_key(self, repo_dir, source_repo_path):
+        cache_key = (
+            repo_dir,
+            os.path.abspath(source_repo_path) if source_repo_path else "",
+            "test-snapshot",
+        )
+        self.candidate_prepared.append(
+            {
+                "repo_dir": repo_dir,
+                "source_repo_path": source_repo_path,
+                "source_candidate_cache_key": cache_key,
+            }
+        )
+        return cache_key, None
+
     def _references(self):
         return [
             RAGSource(
@@ -67,6 +99,9 @@ class FakeRAGAgent:
         repo_name,
         repo_dir,
         source_repo_path=None,
+        source_candidate_cache_key=None,
+        source_repo_branch="",
+        source_repo_commit="",
         history_messages=None,
         thread_id=None,
     ):
@@ -76,6 +111,9 @@ class FakeRAGAgent:
                 "repo_name": repo_name,
                 "repo_dir": repo_dir,
                 "source_repo_path": source_repo_path,
+                "source_candidate_cache_key": source_candidate_cache_key,
+                "source_repo_branch": source_repo_branch,
+                "source_repo_commit": source_repo_commit,
                 "history_messages": list(history_messages or []),
                 "thread_id": thread_id,
             }
@@ -97,6 +135,9 @@ class FakeRAGAgent:
         repo_name,
         repo_dir,
         source_repo_path=None,
+        source_candidate_cache_key=None,
+        source_repo_branch="",
+        source_repo_commit="",
         history_messages=None,
         thread_id=None,
     ):
@@ -106,6 +147,9 @@ class FakeRAGAgent:
                 "repo_name": repo_name,
                 "repo_dir": repo_dir,
                 "source_repo_path": source_repo_path,
+                "source_candidate_cache_key": source_candidate_cache_key,
+                "source_repo_branch": source_repo_branch,
+                "source_repo_commit": source_repo_commit,
                 "history_messages": list(history_messages or []),
                 "thread_id": thread_id,
             }
@@ -291,6 +335,75 @@ def test_request_thread_ids_are_independent_and_history_is_request_scoped(tmp_pa
     assert re.fullmatch(r"[A-Za-z0-9_.-]+", first_call["thread_id"])
 
 
+def test_concurrent_same_repo_requests_share_agent_without_request_crosstalk(tmp_path):
+    class BlockingFakeRAGAgent(FakeRAGAgent):
+        barrier = threading.Barrier(2)
+
+        def ask(
+            self,
+            question,
+            repo_name,
+            repo_dir,
+            source_repo_path=None,
+            source_candidate_cache_key=None,
+            source_repo_branch="",
+            source_repo_commit="",
+            history_messages=None,
+            thread_id=None,
+        ):
+            self.barrier.wait(timeout=3)
+            return super().ask(
+                question,
+                repo_name,
+                repo_dir,
+                source_repo_path=source_repo_path,
+                source_candidate_cache_key=source_candidate_cache_key,
+                source_repo_branch=source_repo_branch,
+                source_repo_commit=source_repo_commit,
+                history_messages=history_messages,
+                thread_id=thread_id,
+            )
+
+    FakeRAGAgent.instances = []
+    agent_service = AgentService()
+    configure_local_roots(agent_service, tmp_path)
+    service = RAGService(
+        agent_factory=BlockingFakeRAGAgent, agent_service=agent_service
+    )
+    write_wiki_file(tmp_path, "sub", "README.md", "# Doc\ncontent\n")
+
+    first_history = [{"role": "user", "content": "first-history"}]
+    second_history = [{"role": "assistant", "content": "second-history"}]
+    requests = [
+        rag_request(question="first concurrent question", history=first_history),
+        rag_request(question="second concurrent question", history=second_history),
+    ]
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        answers = list(executor.map(service.ask, requests))
+
+    assert [answer.answer for answer in answers] == [
+        "fast:first concurrent question",
+        "fast:second concurrent question",
+    ]
+    assert len(FakeRAGAgent.instances) == 1
+    agent = FakeRAGAgent.instances[0]
+    calls = {call["question"]: call for call in agent.asked}
+    assert set(calls) == {"first concurrent question", "second concurrent question"}
+    assert calls["first concurrent question"]["history_messages"][0].content == (
+        "first-history"
+    )
+    assert calls["second concurrent question"]["history_messages"][0].content == (
+        "second-history"
+    )
+    assert (
+        calls["first concurrent question"]["thread_id"]
+        != calls["second concurrent question"]["thread_id"]
+    )
+    assert calls["first concurrent question"]["repo_dir"] == "github_owner_repo"
+    assert calls["second concurrent question"]["repo_dir"] == "github_owner_repo"
+
+
 def test_service_passes_current_clone_path_to_agent(tmp_path):
     service = make_service(tmp_path)
     write_wiki_file(tmp_path, "sub", "README.md", "# Doc\ncontent\n")
@@ -300,6 +413,32 @@ def test_service_passes_current_clone_path_to_agent(tmp_path):
     service.ask(rag_request(question="Where is RAGService implemented?"))
 
     assert FakeRAGAgent.instances[0].asked[0]["source_repo_path"] == str(clone_dir)
+    assert FakeRAGAgent.instances[0].asked[0]["source_candidate_cache_key"] == (
+        "github_owner_repo",
+        os.path.abspath(clone_dir),
+        "test-snapshot",
+    )
+
+
+def test_service_prepares_source_candidate_terms_after_resolving_clone_path(tmp_path):
+    service = make_service(tmp_path)
+    write_wiki_file(tmp_path, "sub", "README.md", "# Doc\ncontent\n")
+    clone_dir = tmp_path / ".repos" / "github_owner_repo"
+    clone_dir.mkdir(parents=True)
+
+    service.ask(rag_request(question="Where is RAGService implemented?"))
+
+    assert FakeRAGAgent.instances[0].candidate_prepared == [
+        {
+            "repo_dir": "github_owner_repo",
+            "source_repo_path": str(clone_dir),
+            "source_candidate_cache_key": (
+                "github_owner_repo",
+                os.path.abspath(clone_dir),
+                "test-snapshot",
+            ),
+        }
+    ]
 
 
 def test_service_uses_legacy_github_clone_path_when_current_clone_missing(tmp_path):
@@ -343,6 +482,97 @@ def test_service_stream_preserves_thinking_fields(tmp_path):
     assert events[0].answer == "fast:stream?"
     assert events[0].thinking == "thinking:stream?"
     assert events[0].thinking_delta == "thinking:stream?"
+
+
+def test_agent_stream_defers_blocking_generate_llm_invoke(monkeypatch):
+    class FakeLLM:
+        def __init__(self):
+            self.invoke_message_counts = []
+            self.stream_message_counts = []
+
+        def invoke(self, messages):
+            self.invoke_message_counts.append(len(messages))
+            if len(messages) > 1:
+                raise AssertionError("streaming should not invoke blocking generation")
+            return AIMessage(content="yes")
+
+        def stream(self, messages):
+            self.stream_message_counts.append(len(messages))
+            yield AIMessageChunk(content="streamed answer")
+
+    class FakeVectorstore:
+        def similarity_search_with_score(self, _question, k):
+            return [
+                (
+                    Document(
+                        page_content="Repository overview.",
+                        metadata={"source": "README.md"},
+                    ),
+                    0.1,
+                )
+            ]
+
+    fake_llm = FakeLLM()
+    monkeypatch.setattr("agents.rag_agent.CONFIG.get_llm", lambda: fake_llm)
+
+    agent = RAGAgent(mode="fast", use_cross_encoder=False)
+    agent.vectorstores = {"repo": FakeVectorstore()}
+
+    events = list(
+        agent.stream(
+            "What does this repository do?",
+            "github:owner/repo",
+            "repo",
+            thread_id="test-stream-defers-generate",
+        )
+    )
+
+    assert fake_llm.invoke_message_counts == [1]
+    assert fake_llm.stream_message_counts == [2]
+    assert events[-1].node == "Generate"
+    assert events[-1].answer == "streamed answer"
+
+
+def test_generate_rag_node_invokes_llm_when_not_deferred(monkeypatch):
+    class FakeLLM:
+        def __init__(self):
+            self.invoke_message_counts = []
+
+        def invoke(self, messages):
+            self.invoke_message_counts.append(len(messages))
+            return AIMessage(content="complete rag answer")
+
+    fake_llm = FakeLLM()
+    monkeypatch.setattr("agents.rag_agent.CONFIG.get_llm", lambda: fake_llm)
+
+    agent = RAGAgent(mode="fast", use_cross_encoder=False)
+    result = agent._generate_rag_node(
+        {
+            "messages": [],
+            "question": "question",
+            "original_question": "question",
+            "documents": [],
+            "accumulated_docs": [],
+            "answer": "",
+            "thinking": "",
+            "is_sufficient": False,
+            "retrieval_count": 0,
+            "is_repo_related": True,
+            "repo_name": "github:owner/repo",
+            "repo_dir": "repo",
+            "source_repo_path": None,
+            "source_search_needed": False,
+            "source_search_context": "",
+            "source_search_status": "not_run",
+            "query_analysis_status": "not_run",
+            "query_analysis_reason": "",
+            "query_analysis_source_search_terms": [],
+            "defer_generation": False,
+        }
+    )
+
+    assert fake_llm.invoke_message_counts == [2]
+    assert result["answer"] == "complete rag answer"
 
 
 def test_current_repo_without_vectorstore_does_not_fallback_to_other_repo():
@@ -553,10 +783,13 @@ def test_fast_rrf_fusion_skips_cross_encoder(monkeypatch):
         lambda: pytest.fail("fast mode must not load CrossEncoder"),
     )
 
-    fused = agent._rrf_fusion([(low, 0.1, 0), (high, 0.9, 0)])
-    selected = agent._select_final_documents(
-        "question", [(low, 0.1, 0), (high, 0.9, 0)]
-    )
+    candidates = [
+        dense_candidate(low, 0.1, 2),
+        dense_candidate(high, 0.9, 1),
+    ]
+
+    fused = agent._rrf_fusion(candidates)
+    selected = agent._select_final_documents("question", candidates)
 
     assert agent.use_cross_encoder is False
     assert [doc for doc, _ in fused] == [high, low]
@@ -624,7 +857,7 @@ def test_smart_rerank_uses_cross_encoder_when_enabled(monkeypatch):
     monkeypatch.setattr(agent, "_get_cross_encoder", lambda: fake_cross_encoder)
 
     selected = agent._select_final_documents(
-        "question", [(high, 0.9, 0), (low, 0.1, 0)]
+        "question", [dense_candidate(high, 0.9, 1), dense_candidate(low, 0.1, 2)]
     )
 
     assert agent.use_cross_encoder is True
@@ -669,24 +902,24 @@ def test_smart_cross_encoder_keeps_parent_backfill_fallback_candidates(monkeypat
     monkeypatch.setattr(agent, "_get_cross_encoder", lambda: fake_cross_encoder)
 
     accumulated_docs = [
-        (
+        dense_candidate(
             Document(
                 page_content=f"duplicate child {index}",
                 metadata={"parent_id": "p1", "chunk_id": f"p1-c{index}"},
             ),
             1.0 - index * 0.01,
-            0,
+            index + 1,
         )
         for index in range(3)
     ]
     accumulated_docs.extend(
-        (
+        dense_candidate(
             Document(
                 page_content=f"child {index}",
                 metadata={"parent_id": f"p{index}", "chunk_id": f"p{index}-child"},
             ),
             0.8 - index * 0.01,
-            0,
+            index + 2,
         )
         for index in range(2, 5)
     )
@@ -852,7 +1085,13 @@ def test_child_hits_map_to_unique_parent_context():
     )
 
     selected = agent._select_final_documents(
-        "question", [(child_a, 0.9, 0), (child_b, 0.8, 0), (child_c, 0.7, 0)], "repo"
+        "question",
+        [
+            dense_candidate(child_a, 0.9, 1),
+            dense_candidate(child_b, 0.8, 2),
+            dense_candidate(child_c, 0.7, 3),
+        ],
+        "repo",
     )
 
     assert [doc.metadata["parent_id"] for doc in selected] == ["p1", "p2"]
@@ -885,24 +1124,24 @@ def test_fast_parent_backfill_uses_lower_ranked_children_after_dedupe():
     agent.repo_parent_orders = {"repo": [f"p{index}" for index in range(1, 6)]}
 
     accumulated_docs = [
-        (
+        dense_candidate(
             Document(
                 page_content=f"duplicate child {index}",
                 metadata={"parent_id": "p1", "chunk_id": f"p1-c{index}"},
             ),
             1.0 - index * 0.01,
-            0,
+            index + 1,
         )
         for index in range(5)
     ]
     accumulated_docs.extend(
-        (
+        dense_candidate(
             Document(
                 page_content=f"child {index}",
                 metadata={"parent_id": f"p{index}", "chunk_id": f"p{index}-child"},
             ),
             0.8 - index * 0.01,
-            0,
+            index + 4,
         )
         for index in range(2, 6)
     )
@@ -976,13 +1215,46 @@ def test_smart_parent_expansion_uses_adjacent_parent_index_across_headings():
 
     selected = agent._select_final_documents(
         "question",
-        [(child_a, 0.9, 0)],
+        [dense_candidate(child_a, 0.9, 1)],
         "repo",
     )
 
     assert [doc.metadata["parent_id"] for doc in selected] == ["p2", "p1", "p3"]
     assert selected[1].metadata["expanded_from_parent_id"] == "p2"
     assert selected[2].metadata["expanded_from_parent_id"] == "p2"
+
+
+def test_parent_neighbor_index_rebuilds_when_parent_store_is_replaced():
+    agent = RAGAgent(mode="smart", use_cross_encoder=False)
+    agent.repo_parent_stores = {
+        "repo": {
+            "old": {"parent_id": "old", "source_path": "README.md", "parent_index": 0},
+            "selected": {
+                "parent_id": "selected",
+                "source_path": "README.md",
+                "parent_index": 1,
+            },
+        }
+    }
+
+    assert agent._neighbor_parent_ids(
+        "repo", agent.repo_parent_stores["repo"]["selected"]
+    ) == ("old", "")
+
+    agent.repo_parent_stores = {
+        "repo": {
+            "new": {"parent_id": "new", "source_path": "README.md", "parent_index": 0},
+            "selected": {
+                "parent_id": "selected",
+                "source_path": "README.md",
+                "parent_index": 1,
+            },
+        }
+    }
+
+    assert agent._neighbor_parent_ids(
+        "repo", agent.repo_parent_stores["repo"]["selected"]
+    ) == ("new", "")
 
 
 def test_fast_mode_short_parent_selection_expands_one_neighbor():
@@ -1026,7 +1298,9 @@ def test_fast_mode_short_parent_selection_expands_one_neighbor():
         page_content="child", metadata={"parent_id": "p1", "chunk_id": "c1"}
     )
 
-    selected = agent._select_final_documents("question", [(child, 0.9, 0)], "repo")
+    selected = agent._select_final_documents(
+        "question", [dense_candidate(child, 0.9, 1)], "repo"
+    )
 
     assert [doc.metadata["parent_id"] for doc in selected] == ["p1", "p2"]
     assert selected[1].metadata["expanded_from_parent_id"] == "p1"
@@ -1073,7 +1347,9 @@ def test_fast_mode_long_parent_selection_does_not_expand_neighbors():
         page_content="child", metadata={"parent_id": "p1", "chunk_id": "c1"}
     )
 
-    selected = agent._select_final_documents("question", [(child, 0.9, 0)], "repo")
+    selected = agent._select_final_documents(
+        "question", [dense_candidate(child, 0.9, 1)], "repo"
+    )
 
     assert [doc.metadata["parent_id"] for doc in selected] == ["p1"]
     assert all("expanded_from_parent_id" not in doc.metadata for doc in selected)
@@ -1122,7 +1398,9 @@ def test_parent_context_budget_skip_is_logged(caplog):
         page_content="child", metadata={"parent_id": "p1", "chunk_id": "c1"}
     )
 
-    selected = agent._select_final_documents("question", [(child, 0.9, 0)], "repo")
+    selected = agent._select_final_documents(
+        "question", [dense_candidate(child, 0.9, 1)], "repo"
+    )
 
     assert [doc.metadata["parent_id"] for doc in selected] == ["p1"]
     assert "rag_parent_context_budget_skip" in caplog.text

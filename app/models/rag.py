@@ -30,6 +30,20 @@ class RAGSource(BaseModel):
     doc_mode: RAGDocMode = Field(..., description="Wiki document mode")
 
 
+class RAGCodeReference(BaseModel):
+    id: str = Field(..., description='Code citation identifier, e.g. "C1"')
+    path: str = Field(..., description="Repository-relative source file path")
+    start_line: int = Field(..., description="Start line for the source span")
+    end_line: int = Field(..., description="End line for the source span")
+    symbol: str = Field("", description="Best matched symbol name, when available")
+    kind: str = Field("", description="Source span kind, e.g. class/function/lexical")
+    branch: str = Field("", description="Source repository branch, when available")
+    source_branch: str = Field(
+        "", description="Alias for the source repository branch, when available"
+    )
+    commit: str = Field("", description="Source repository commit SHA, when available")
+
+
 class RAGErrorData(BaseModel):
     code: str = Field(..., description="Stable RAG business error code")
     message: str = Field(..., description="Human-readable error message")
@@ -74,6 +88,10 @@ class RAGAnswerData(BaseModel):
         default_factory=list,
         description="Structured referenced wiki sources used to generate the answer",
     )
+    code_references: List[RAGCodeReference] = Field(
+        default_factory=list,
+        description="Structured source-code references used to generate the answer; source text is not included",
+    )
 
 
 class RAGStreamStepData(BaseModel):
@@ -104,6 +122,10 @@ class RAGStreamStepData(BaseModel):
     references: List[RAGSource] = Field(
         default_factory=list,
         description="Structured referenced wiki sources up to this step",
+    )
+    code_references: List[RAGCodeReference] = Field(
+        default_factory=list,
+        description="Structured source-code references up to this step; source text is not included",
     )
     error: Optional[RAGErrorData] = Field(
         None, description="Business error data when node is Error"

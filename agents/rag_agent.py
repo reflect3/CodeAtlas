@@ -2,6 +2,8 @@ import logging
 import os
 import json
 import re
+import subprocess
+import threading
 import time
 import uuid
 from collections import defaultdict
@@ -26,13 +28,27 @@ from langchain_core.messages import BaseMessage, HumanMessage, AIMessage, System
 from langgraph.graph.message import add_messages
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import StateGraph, START, END
+from pydantic import BaseModel, ConfigDict, Field
 from sentence_transformers import CrossEncoder
 
 from config import CONFIG
 from agents.embeddings import create_embeddings
 from agents.rag_bm25 import WikiBM25Index, WikiBM25IndexMiss
-from agents.rag_source_search import SourceCodeSearcher, should_search_source
-from app.models.rag import RAGAnswerData, RAGChatMessage, RAGSource, RAGStreamStepData
+from agents.rag_source_search import (
+    SourceCandidateTerms,
+    SourceCodeSearcher,
+    SourceSearchLimits,
+    SourceSearchQueryGroup,
+    has_source_detail_wording,
+    should_search_source,
+)
+from app.models.rag import (
+    RAGAnswerData,
+    RAGChatMessage,
+    RAGCodeReference,
+    RAGSource,
+    RAGStreamStepData,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -50,6 +66,7 @@ class RetrievalCandidate:
 
 # Accumulated retrieval evidence before identity-level fusion.
 AccumulatedDoc = RetrievalCandidate
+SourceCandidateCacheKey = Tuple[str, str, str]
 
 
 class RAGAgentError(RuntimeError):
@@ -72,9 +89,73 @@ class RAGState(TypedDict):
     repo_name: str
     repo_dir: str  # Key for vectorstore lookup
     source_repo_path: Optional[str]
+    source_candidate_cache_key: SourceCandidateCacheKey
+    source_repo_branch: str
+    source_repo_commit: str
     source_search_needed: bool
     source_search_context: str
     source_search_status: str
+    query_analysis_status: str
+    query_analysis_reason: str
+    query_analysis_source_search_terms: List[str]
+    intent_type: str
+    doc_budget: str
+    source_budget: str
+    intent_gate_status: str
+    intent_gate_reason: str
+    wiki_max_rounds: int
+    wiki_retrieval_k: int
+    wiki_rerank_top_n: int
+    wiki_judge_max_calls: int
+    wiki_dense_candidate_cap: int
+    wiki_bm25_candidate_cap: int
+    wiki_retrieval_rounds: int
+    wiki_judge_calls: int
+    source_max_scanned_files: int
+    source_max_candidate_files: int
+    source_max_snippets: int
+    source_max_context_chars: int
+    source_rewrite_max_calls: int
+    source_salvage_max_calls: int
+    source_rewrite_count: int
+    source_salvage_count: int
+    source_evidence_status: str
+    code_references: List[RAGCodeReference]
+    wiki_evidence: Dict[str, Any]
+    source_evidence: Dict[str, Any]
+    merged_evidence: Dict[str, Any]
+    defer_generation: bool
+
+
+class RAGQueryAnalysis(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    is_repo_related: bool
+    doc_retrieval_query: str
+    source_search_terms: List[str] = Field(default_factory=list)
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class RAGQueryAnalysisInvocation:
+    analysis: RAGQueryAnalysis
+    outcome: str
+
+
+class RAGQueryAnalysisInvocationError(RuntimeError):
+    def __init__(self, outcome: str, cause: Exception):
+        super().__init__(str(cause))
+        self.outcome = outcome
+        self.cause = cause
+
+
+@dataclass(frozen=True)
+class RAGIntentBudgetDecision:
+    intent_type: Literal["doc", "source", "mixed"]
+    doc_budget: Literal["none", "low", "medium", "high"]
+    source_budget: Literal["none", "low", "medium", "high"]
+    reason: str
+    resolved: Dict[str, int]
 
 
 class RAGAgent:
@@ -100,12 +181,89 @@ class RAGAgent:
         "thinking",
     )
     SOURCE_SEARCH_REWRITE_MAX_TERMS = 12
+    SOURCE_SEARCH_REWRITE_MAX_GROUPS = 4
+    SOURCE_SEARCH_REWRITE_MAX_GROUP_TERMS = 6
     WIKI_CHUNK_STRATEGY_VERSION = "wiki-parent-child-v1"
     WIKI_PARENT_MAX_CHARS = 6000
     WIKI_CHILD_MAX_CHARS = 1200
     WIKI_CHILD_OVERLAP_CHARS = 160
     WIKI_MAX_PARENT_CONTEXT_CHARS = 18000
     WIKI_FAST_NEIGHBOR_PARENT_MAX_CHARS = 800
+    DOC_BUDGET_TABLE: Dict[str, Dict[str, int]] = {
+        "none": {
+            "wiki_max_rounds": 0,
+            "wiki_retrieval_k": 0,
+            "wiki_dense_candidate_cap": 0,
+            "wiki_bm25_candidate_cap": 0,
+            "wiki_rerank_top_n": 0,
+            "wiki_judge_max_calls": 0,
+        },
+        "low": {
+            "wiki_max_rounds": 1,
+            "wiki_retrieval_k": 4,
+            "wiki_dense_candidate_cap": 4,
+            "wiki_bm25_candidate_cap": 4,
+            "wiki_rerank_top_n": 8,
+            "wiki_judge_max_calls": 0,
+        },
+        "medium": {
+            "wiki_max_rounds": 2,
+            "wiki_retrieval_k": 8,
+            "wiki_dense_candidate_cap": 16,
+            "wiki_bm25_candidate_cap": 16,
+            "wiki_rerank_top_n": 20,
+            "wiki_judge_max_calls": 1,
+        },
+        "high": {
+            "wiki_max_rounds": 5,
+            "wiki_retrieval_k": 10,
+            "wiki_dense_candidate_cap": 50,
+            "wiki_bm25_candidate_cap": 50,
+            "wiki_rerank_top_n": 30,
+            "wiki_judge_max_calls": 5,
+        },
+    }
+    SOURCE_BUDGET_TABLE: Dict[str, Dict[str, int]] = {
+        "none": {
+            "source_max_scanned_files": 0,
+            "source_max_candidate_files": 0,
+            "source_max_snippets": 0,
+            "source_max_context_chars": 0,
+            "source_rewrite_max_calls": 0,
+            "source_salvage_max_calls": 0,
+        },
+        "low": {
+            "source_max_scanned_files": 500,
+            "source_max_candidate_files": 8,
+            "source_max_snippets": 2,
+            "source_max_context_chars": 4000,
+            "source_rewrite_max_calls": 0,
+            "source_salvage_max_calls": 0,
+        },
+        "medium": {
+            "source_max_scanned_files": 1500,
+            "source_max_candidate_files": 12,
+            "source_max_snippets": 4,
+            "source_max_context_chars": 8000,
+            "source_rewrite_max_calls": 1,
+            "source_salvage_max_calls": 0,
+        },
+        "high": {
+            "source_max_scanned_files": 3000,
+            "source_max_candidate_files": 20,
+            "source_max_snippets": 5,
+            "source_max_context_chars": 12000,
+            "source_rewrite_max_calls": 1,
+            "source_salvage_max_calls": 1,
+        },
+    }
+    SOURCE_INSUFFICIENT_STATUSES = {
+        "insufficient_no_terms",
+        "insufficient_no_matches",
+        "insufficient_clone_missing",
+        "insufficient_disabled",
+        "insufficient_error",
+    }
 
     def __init__(
         self,
@@ -153,9 +311,15 @@ class RAGAgent:
         self.repo_wiki_meta: Dict[str, Dict[str, Any]] = {}
         self.repo_parent_stores: Dict[str, Dict[str, Dict[str, Any]]] = {}
         self.repo_parent_orders: Dict[str, List[str]] = {}
+        self.repo_parent_neighbor_indexes: Dict[str, Dict[Tuple[str, int], str]] = {}
+        self.repo_parent_neighbor_store_ids: Dict[str, int] = {}
         self.repo_bm25_indexes: Dict[str, WikiBM25Index] = {}
         self.repo_bm25_status: Dict[str, str] = {}
         self.source_searcher = SourceCodeSearcher()
+        self.repo_source_candidate_terms: Dict[
+            SourceCandidateCacheKey, SourceCandidateTerms
+        ] = {}
+        self._source_candidate_terms_lock = threading.Lock()
 
         # RRF and reranking settings
         self.rrf_k = rrf_k
@@ -691,10 +855,55 @@ class RAGAgent:
         )
 
     @staticmethod
-    def _create_source_search_rewrite_prompt(
+    def _create_query_analysis_prompt(
         question: str, repo_name: str, history: str
     ) -> HumanMessage:
+        """Create prompt for structured repository-query analysis."""
+        return HumanMessage(
+            content=dedent(
+                f"""
+                Analyze the user's question for repository "{repo_name}".
+
+                Conversation history:
+                {history or "(no prior conversation)"}
+
+                Current question:
+                {question}
+
+                Return ONLY valid JSON or structured output with exactly these keys:
+                {{
+                  "is_repo_related": true,
+                  "doc_retrieval_query": "concise document retrieval query",
+                  "source_search_terms": ["term1", "term2"],
+                  "reason": "short diagnostic reason"
+                }}
+
+                Rules:
+                - Return "is_repo_related": false only for questions outside the current repository.
+                - For repository-related questions, "doc_retrieval_query" must be a concise retrieval query.
+                - For non-repository questions, "doc_retrieval_query" may be empty.
+                - "source_search_terms" must contain only concrete file names, paths,
+                  identifiers, API names, class/function names, or business/domain terms
+                  likely to appear in source code.
+                - Do not include generic terms such as where, implementation, service,
+                  function, class, module, 哪里, 实现, or 模块.
+                - Use bounded conversation history only to resolve vague references such
+                  as "it" or "this flow".
+                - Do not provide confidence scores, alternate queries, multi-query plans,
+                  long explanations, or final answers.
+                """
+            ).strip(),
+        )
+
+    @staticmethod
+    def _create_source_search_rewrite_prompt(
+        question: str,
+        repo_name: str,
+        history: str,
+        candidate_terms: Optional[Sequence[str]] = None,
+    ) -> HumanMessage:
         """Create a bounded source-search-only rewrite prompt."""
+        candidate_block = RAGAgent._format_source_candidate_terms(candidate_terms or ())
         return HumanMessage(
             content=dedent(
                 f"""
@@ -706,22 +915,48 @@ class RAGAgent:
                 Current question:
                 {question}
 
+                Repository candidate terms:
+                {candidate_block}
+
                 Return ONLY valid JSON with this shape:
-                {{"query": "concise code search query", "terms": ["term1", "term2"]}}
+                {{
+                  "query": "optional diagnostic summary",
+                  "queries": [
+                    {{"name": "business_entity", "terms": ["term1", "term2"]}},
+                    {{"name": "permission_framework", "terms": ["term3", "term4"]}}
+                  ]
+                }}
 
                 Rules:
-                - Only the "terms" array is used for retrieval; "query" is optional
-                  diagnostic text and is not used for source-code search.
+                - Only the terms arrays inside "queries" are used for retrieval;
+                  "query" is optional diagnostic text and is not used for
+                  source-code search.
+                - Create separate query groups for distinct retrieval intents.
+                  Do not put unrelated business entities, identifiers, fields,
+                  frameworks, or permissions into one mixed group.
                 - Include only concrete file names, paths, class/function/API identifiers,
                   or business/domain object terms that can plausibly appear in source code.
+                - Prefer terms copied exactly from the repository candidate terms when
+                  they are available. Do not invent arbitrary identifiers that are absent
+                  from the candidate terms unless the identifier or path appears explicitly
+                  in the current question.
                 - Use recent conversation history only to resolve vague references in the
                   current question.
                 - If the current question plus history does not identify a concrete code or
-                  business object, return {{"query": "", "terms": []}}.
+                  business object, return {{"query": "", "queries": []}}.
                 - Keep terms short and bounded. Do not include generic words like module,
                   implementation, where, service, function, class, 模块, 实现, 哪里.
                 """
             ).strip(),
+        )
+
+    @staticmethod
+    def _format_source_candidate_terms(candidate_terms: Sequence[str]) -> str:
+        if not candidate_terms:
+            return "(not available)"
+        return "\n".join(
+            f"- {SourceCodeSearcher._truncate_term(str(term))}"
+            for term in candidate_terms
         )
 
     @staticmethod
@@ -749,7 +984,8 @@ class RAGAgent:
     ) -> HumanMessage:
         """Create user prompt for RAG-based answer generation."""
         citation_instructions = (
-            "\n                - Cite source labels inline using [S1], [S2], etc. for repository facts"
+            "\n                - Cite wiki labels inline using [S1], [S2], etc. for documentation facts"
+            "\n                - Cite code labels inline using [C1], [C2], etc. for source-code evidence"
             "\n                - Only use citation labels that appear in the context"
             if cite_mode
             else ""
@@ -805,16 +1041,32 @@ class RAGAgent:
         graph = StateGraph(RAGState)
 
         # Add nodes
+        if self.mode in {"smart", "cite"}:
+            graph.add_node("query_analysis", self._query_analysis_node)
         graph.add_node("check_intent", self._check_intent_node)
         graph.add_node("rewrite", self._rewrite_node)
         graph.add_node("retrieve", self._retrieve_node)
         graph.add_node("judge", self._judge_node)
         graph.add_node("source_search", self._source_search_node)
+        graph.add_node("intent_budget_gate", self._intent_budget_gate_node)
+        graph.add_node("evidence_merge", self._evidence_merge_node)
         graph.add_node("generate_rag", self._generate_rag_node)
         graph.add_node("generate_direct", self._generate_direct_node)
 
         # Add edges
-        graph.add_edge(START, "check_intent")
+        if self.mode in {"smart", "cite"}:
+            graph.add_edge(START, "query_analysis")
+            graph.add_conditional_edges(
+                "query_analysis",
+                self._route_after_query_analysis,
+                {
+                    "intent_gate": "intent_budget_gate",
+                    "direct": "generate_direct",
+                    "legacy": "check_intent",
+                },
+            )
+        else:
+            graph.add_edge(START, "check_intent")
         graph.add_conditional_edges(
             "check_intent",
             lambda s: (
@@ -830,25 +1082,677 @@ class RAGAgent:
         )
         graph.add_edge("rewrite", "retrieve")
         graph.add_conditional_edges(
+            "intent_budget_gate",
+            self._route_after_intent_budget_gate,
+            {
+                "retrieve": "retrieve",
+                "source_search": "source_search",
+            },
+        )
+        graph.add_conditional_edges(
             "retrieve",
-            lambda _s: "source_search" if self.mode == "fast" else "judge",
-            {"judge": "judge", "source_search": "source_search"},
+            self._route_after_retrieve,
+            {
+                "judge": "judge",
+                "source_search": "source_search",
+                "evidence_merge": "evidence_merge",
+            },
         )
         graph.add_conditional_edges(
             "judge",
-            lambda s: "source_search" if s.get("is_sufficient", False) else "retrieve",
-            {"retrieve": "retrieve", "source_search": "source_search"},
+            self._route_after_judge,
+            {
+                "retrieve": "retrieve",
+                "source_search": "source_search",
+                "evidence_merge": "evidence_merge",
+            },
         )
-        graph.add_edge("source_search", "generate_rag")
+        graph.add_conditional_edges(
+            "source_search",
+            self._route_after_source_search,
+            {
+                "retrieve": "retrieve",
+                "evidence_merge": "evidence_merge",
+                "generate": "generate_rag",
+            },
+        )
+        graph.add_edge("evidence_merge", "generate_rag")
         graph.add_edge("generate_rag", END)
         graph.add_edge("generate_direct", END)
 
         return graph.compile(checkpointer=self.memory)
 
+    @staticmethod
+    def _route_after_query_analysis(state: RAGState) -> str:
+        # Planner failures and direct-route successes both have is_repo_related=False;
+        # status must be checked first to preserve the legacy fallback path.
+        status = state.get("query_analysis_status", "not_run")
+        if status == "failed":
+            return "legacy"
+        if status == "ok":
+            return "intent_gate" if state.get("is_repo_related", False) else "direct"
+        return "legacy"
+
+    @staticmethod
+    def _contains_any(text: str, terms: Sequence[str]) -> bool:
+        return any(term and term in text for term in terms)
+
+    @classmethod
+    def _has_document_scope_signal(cls, question: str, lowered: str) -> bool:
+        return cls._contains_any(
+            question,
+            (
+                "只看文档",
+                "根据文档",
+                "文档里",
+                "README",
+                "readme",
+                "说明文档",
+            ),
+        ) or cls._contains_any(
+            lowered,
+            (
+                "documentation",
+                "document only",
+                "docs only",
+                "readme",
+            ),
+        )
+
+    @classmethod
+    def _has_architecture_signal(cls, question: str, lowered: str) -> bool:
+        return cls._contains_any(
+            question,
+            (
+                "架构",
+                "设计",
+                "模型",
+                "整体流程",
+                "项目结构",
+                "模块结构",
+                "结构",
+            ),
+        ) or cls._contains_any(
+            lowered,
+            (
+                "architecture",
+                "design",
+                "model",
+                "structure",
+                "overall flow",
+            ),
+        )
+
+    @classmethod
+    def _has_security_signal(cls, question: str, lowered: str) -> bool:
+        return cls._contains_any(
+            question,
+            (
+                "权限",
+                "漏洞",
+                "越权",
+                "鉴权",
+                "授权",
+                "认证",
+                "访问控制",
+                "数据隔离",
+                "安全",
+                "能不能看到",
+                "能否访问",
+                "查看别人的",
+            ),
+        ) or cls._contains_any(
+            lowered,
+            (
+                "security",
+                "vulnerability",
+                "permission",
+                "authorization",
+                "authentication",
+                "access control",
+                "data isolation",
+                "privilege",
+                "auth",
+            ),
+        )
+
+    @classmethod
+    def _has_performance_signal(cls, question: str, lowered: str) -> bool:
+        return cls._contains_any(
+            question,
+            (
+                "性能",
+                "慢接口",
+                "接口慢",
+                "瓶颈",
+                "N+1",
+                "查询问题",
+                "性能问题",
+            ),
+        ) or cls._contains_any(
+            lowered,
+            (
+                "performance",
+                "slow endpoint",
+                "bottleneck",
+                "n+1",
+                "slow query",
+                "api performance",
+            ),
+        )
+
+    @classmethod
+    def _has_source_scope_signal(cls, question: str, lowered: str) -> bool:
+        return (
+            should_search_source(question)
+            or cls._contains_any(
+                question,
+                (
+                    "源码",
+                    "代码",
+                    "实现",
+                    "函数",
+                    "文件",
+                    "类",
+                    "方法",
+                    "调用链",
+                    "配置在哪里",
+                    "接口",
+                    "从源码",
+                    "代码结构",
+                ),
+            )
+            or cls._contains_any(
+                lowered,
+                (
+                    "source",
+                    "source code",
+                    "implementation",
+                    "implemented",
+                    "function",
+                    "class",
+                    "file",
+                    "path",
+                    "call chain",
+                    "config",
+                    "api",
+                    "endpoint",
+                    "from source",
+                ),
+            )
+        )
+
+    @classmethod
+    def _has_qualitative_signal(cls, question: str, lowered: str) -> bool:
+        return cls._contains_any(
+            question,
+            ("优点", "缺点", "亮点", "问题", "风险", "优势", "劣势"),
+        ) or cls._contains_any(
+            lowered,
+            ("advantage", "disadvantage", "strength", "weakness", "risk", "problem"),
+        )
+
+    @classmethod
+    def _requires_high_source_budget(cls, question: str, lowered: str) -> bool:
+        return (
+            cls._has_security_signal(question, lowered)
+            or cls._has_performance_signal(question, lowered)
+            or cls._contains_any(question, ("从源码", "源码看"))
+            or cls._contains_any(lowered, ("from source", "source-level"))
+        )
+
+    @classmethod
+    def _classify_rag_intent(
+        cls, question: str, planner_terms: Sequence[str]
+    ) -> Tuple[Literal["doc", "source", "mixed"], str]:
+        lowered = question.lower()
+        doc_scope = cls._has_document_scope_signal(question, lowered)
+        arch_signal = cls._has_architecture_signal(question, lowered)
+        security_signal = cls._has_security_signal(question, lowered)
+        performance_signal = cls._has_performance_signal(question, lowered)
+        source_signal = cls._has_source_scope_signal(question, lowered)
+        qualitative_signal = cls._has_qualitative_signal(question, lowered)
+        planner_has_terms = bool(planner_terms)
+
+        if doc_scope and not (source_signal or security_signal or performance_signal):
+            return "doc", "explicit_document_scope"
+        if arch_signal and (source_signal or security_signal or performance_signal):
+            return "mixed", "architecture_plus_source_or_risk"
+        if doc_scope and (source_signal or security_signal or performance_signal):
+            return "mixed", "document_object_plus_source_or_risk"
+        if security_signal:
+            return "source", "security_requires_source_evidence"
+        if performance_signal:
+            return "source", "performance_requires_source_evidence"
+        if source_signal:
+            return "source", "source_detail_wording"
+        if arch_signal:
+            return "doc", "architecture_document_context"
+        if qualitative_signal:
+            return "doc", "qualitative_document_context"
+        if planner_has_terms and has_source_detail_wording(question):
+            return "source", "planner_terms_with_source_detail_wording"
+        return "doc", "default_document_context"
+
+    def _base_source_limits(self) -> SourceSearchLimits:
+        limits = getattr(self.source_searcher, "limits", None)
+        if isinstance(limits, SourceSearchLimits):
+            return limits
+        return SourceSearchLimits.from_config()
+
+    @staticmethod
+    def _configured_source_limit(name: str, default: int) -> int:
+        return max(0, int(getattr(CONFIG, name, default)))
+
+    def _cap_source_budget_value(
+        self,
+        source_budget: str,
+        field: str,
+        base_value: int,
+        budget_value: int,
+        config_name: str,
+        config_default: int,
+    ) -> int:
+        configured_value = self._configured_source_limit(config_name, config_default)
+        effective = min(base_value, budget_value)
+        if (
+            configured_value != config_default
+            and configured_value > budget_value
+            and effective == budget_value
+        ):
+            logger.warning(
+                "rag_source_budget_cap_clamped source_budget=%s field=%s "
+                "configured_cap=%s budget_cap=%s effective_cap=%s",
+                source_budget,
+                field,
+                configured_value,
+                budget_value,
+                effective,
+            )
+        return effective
+
+    def _resolve_source_budget_caps(self, source_budget: str) -> Dict[str, int]:
+        table = self.SOURCE_BUDGET_TABLE.get(
+            source_budget, self.SOURCE_BUDGET_TABLE["none"]
+        )
+        if source_budget == "none":
+            return dict(table)
+
+        base = self._base_source_limits()
+        return {
+            "source_max_scanned_files": self._cap_source_budget_value(
+                source_budget,
+                "source_max_scanned_files",
+                base.max_scanned_files,
+                table["source_max_scanned_files"],
+                "RAG_SOURCE_SEARCH_MAX_SCANNED_FILES",
+                3000,
+            ),
+            "source_max_candidate_files": self._cap_source_budget_value(
+                source_budget,
+                "source_max_candidate_files",
+                base.max_candidate_files,
+                table["source_max_candidate_files"],
+                "RAG_SOURCE_SEARCH_MAX_CANDIDATE_FILES",
+                20,
+            ),
+            "source_max_snippets": self._cap_source_budget_value(
+                source_budget,
+                "source_max_snippets",
+                base.max_snippets,
+                table["source_max_snippets"],
+                "RAG_SOURCE_SEARCH_MAX_SNIPPETS",
+                5,
+            ),
+            "source_max_context_chars": self._cap_source_budget_value(
+                source_budget,
+                "source_max_context_chars",
+                base.max_context_chars,
+                table["source_max_context_chars"],
+                "RAG_SOURCE_SEARCH_MAX_CONTEXT_CHARS",
+                12000,
+            ),
+            "source_rewrite_max_calls": table["source_rewrite_max_calls"],
+            "source_salvage_max_calls": table["source_salvage_max_calls"],
+        }
+
+    def _resolve_intent_budget(
+        self, intent_type: Literal["doc", "source", "mixed"], question: str
+    ) -> RAGIntentBudgetDecision:
+        lowered = question.lower()
+        if intent_type == "doc":
+            doc_budget = "high"
+            source_budget = "none"
+        elif intent_type == "source":
+            doc_budget = "low"
+            source_budget = "high"
+        else:
+            doc_budget = "medium"
+            source_budget = (
+                "high"
+                if self._requires_high_source_budget(question, lowered)
+                else "medium"
+            )
+
+        resolved = dict(self.DOC_BUDGET_TABLE[doc_budget])
+        resolved.update(self._resolve_source_budget_caps(source_budget))
+        return RAGIntentBudgetDecision(
+            intent_type=intent_type,
+            doc_budget=doc_budget,
+            source_budget=source_budget,
+            reason=f"{intent_type}:{doc_budget}/{source_budget}",
+            resolved=resolved,
+        )
+
+    @staticmethod
+    def _bounded_reason(reason: str, limit: int = 120) -> str:
+        reason = re.sub(r"\s+", "_", str(reason or "").strip())
+        return reason[:limit] or "unspecified"
+
+    def _intent_budget_gate_node(self, state: RAGState) -> RAGState:
+        original_question = state.get("original_question", state["question"])
+        planner_terms = state.get("query_analysis_source_search_terms", [])
+        intent_type, reason = self._classify_rag_intent(
+            original_question, planner_terms
+        )
+        decision = self._resolve_intent_budget(intent_type, original_question)
+        gate_reason = self._bounded_reason(reason)
+        resolved = decision.resolved
+
+        logger.info(
+            "rag_intent_budget_gate status=ok mode=%s repo_dir=%s intent_type=%s "
+            "doc_budget=%s source_budget=%s reason=%s question_chars=%s "
+            "planner_terms=%s wiki_max_rounds=%s wiki_retrieval_k=%s "
+            "wiki_rerank_top_n=%s wiki_judge_max_calls=%s "
+            "source_max_scanned_files=%s source_max_candidate_files=%s "
+            "source_max_snippets=%s source_max_context_chars=%s",
+            self.mode,
+            state.get("repo_dir", ""),
+            decision.intent_type,
+            decision.doc_budget,
+            decision.source_budget,
+            gate_reason,
+            len(original_question),
+            len(planner_terms or []),
+            resolved["wiki_max_rounds"],
+            resolved["wiki_retrieval_k"],
+            resolved["wiki_rerank_top_n"],
+            resolved["wiki_judge_max_calls"],
+            resolved["source_max_scanned_files"],
+            resolved["source_max_candidate_files"],
+            resolved["source_max_snippets"],
+            resolved["source_max_context_chars"],
+        )
+
+        return {
+            "intent_type": decision.intent_type,
+            "doc_budget": decision.doc_budget,
+            "source_budget": decision.source_budget,
+            "intent_gate_status": "ok",
+            "intent_gate_reason": gate_reason,
+            **resolved,
+            "messages": state["messages"]
+            + [
+                SystemMessage(
+                    content=(
+                        f"[IntentBudget]: intent={decision.intent_type} "
+                        f"doc={decision.doc_budget} source={decision.source_budget}"
+                    )
+                )
+            ],
+        }
+
+    @staticmethod
+    def _route_after_intent_budget_gate(state: RAGState) -> str:
+        intent_type = state.get("intent_type") or "doc"
+        if state.get("intent_gate_status") != "ok" and state.get(
+            "source_search_context"
+        ):
+            intent_type = "source"
+        if intent_type == "doc":
+            return "retrieve"
+        return "source_search"
+
+    def _route_after_retrieve(self, state: RAGState) -> str:
+        if (
+            state.get("intent_gate_status") == "ok"
+            and state.get("intent_type") == "source"
+        ):
+            return "evidence_merge"
+        if self.mode == "fast":
+            return "source_search"
+        return "judge"
+
+    def _route_after_judge(self, state: RAGState) -> str:
+        if state.get("intent_gate_status") == "ok":
+            if not state.get("is_sufficient", False) and state.get(
+                "wiki_retrieval_rounds", 0
+            ) < state.get("wiki_max_rounds", self.max_retrieval_attempts):
+                return "retrieve"
+            return "evidence_merge"
+        return "source_search" if state.get("is_sufficient", False) else "retrieve"
+
+    @staticmethod
+    def _route_after_source_search(state: RAGState) -> str:
+        if state.get("intent_gate_status") != "ok":
+            return "generate"
+
+        intent_type = state.get("intent_type", "doc")
+        if intent_type == "mixed":
+            return (
+                "retrieve"
+                if state.get("doc_budget") != "none"
+                and state.get("wiki_retrieval_rounds", 0)
+                < state.get("wiki_max_rounds", 0)
+                else "evidence_merge"
+            )
+        if intent_type == "source":
+            if state.get("source_evidence_status") == "sufficient":
+                return "evidence_merge"
+            return (
+                "retrieve"
+                if state.get("doc_budget") != "none"
+                and state.get("wiki_retrieval_rounds", 0)
+                < state.get("wiki_max_rounds", 0)
+                else "evidence_merge"
+            )
+        return "evidence_merge"
+
     def _invoke_llm(self, prompt: HumanMessage) -> str:
         """Invoke LLM with prompt and return response."""
         llm = CONFIG.get_llm()
         return llm.invoke([prompt]).content.strip()
+
+    def _query_analysis_node(self, state: RAGState) -> RAGState:
+        """Analyze smart/cite questions with one validated structured planner call."""
+        original_question = state.get("original_question", state["question"])
+        repo_name = state.get("repo_name", "")
+        repo_dir = state.get("repo_dir", "")
+        started = time.perf_counter()
+        try:
+            prompt = self._create_query_analysis_prompt(
+                original_question, repo_name, self._get_history(state)
+            )
+            invocation = self._invoke_query_analysis_with_outcome(prompt)
+            normalized = self._normalize_query_analysis(invocation.analysis)
+            elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
+            logger.info(
+                "rag_query_analysis status=ok outcome=%s mode=%s repo_dir=%s "
+                "repo_name=%s is_repo_related=%s question_chars=%s "
+                "retrieval_query_chars=%s source_terms=%s "
+                "source_term_values=%s elapsed_ms=%s",
+                invocation.outcome,
+                self.mode,
+                repo_dir,
+                repo_name,
+                normalized.is_repo_related,
+                len(original_question),
+                len(normalized.doc_retrieval_query),
+                len(normalized.source_search_terms),
+                SourceCodeSearcher._loggable_terms(normalized.source_search_terms),
+                elapsed_ms,
+            )
+            route = "intent_gate" if normalized.is_repo_related else "direct"
+            update: RAGState = {
+                "query_analysis_status": "ok",
+                "query_analysis_reason": normalized.reason,
+                "query_analysis_source_search_terms": normalized.source_search_terms,
+                "is_repo_related": normalized.is_repo_related,
+                "original_question": original_question,
+                "messages": state["messages"]
+                + [
+                    SystemMessage(
+                        content=(
+                            f"[QueryAnalysis]: status=ok route={route} "
+                            f"terms={len(normalized.source_search_terms)}"
+                        )
+                    )
+                ],
+            }
+            if normalized.is_repo_related:
+                update["question"] = normalized.doc_retrieval_query
+            return update
+        except Exception as exc:
+            elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
+            outcome = "failed"
+            diagnostic_exc = exc
+            if isinstance(exc, RAGQueryAnalysisInvocationError):
+                outcome = exc.outcome
+                diagnostic_exc = exc.cause
+            reason = self._exception_diagnostic(diagnostic_exc)
+            logger.warning(
+                "rag_query_analysis status=failed fallback=legacy reason=%s "
+                "outcome=%s mode=%s repo_dir=%s repo_name=%s question_chars=%s "
+                "elapsed_ms=%s",
+                reason,
+                outcome,
+                self.mode,
+                repo_dir,
+                repo_name,
+                len(original_question),
+                elapsed_ms,
+            )
+            return {
+                "query_analysis_status": "failed",
+                "query_analysis_reason": reason,
+                "query_analysis_source_search_terms": [],
+                "messages": state["messages"]
+                + [
+                    SystemMessage(
+                        content=f"[QueryAnalysis]: status=failed fallback=legacy reason={reason}"
+                    )
+                ],
+            }
+
+    def _invoke_query_analysis_with_outcome(
+        self, prompt: HumanMessage
+    ) -> RAGQueryAnalysisInvocation:
+        """Invoke the structured query planner and return request-local diagnostics."""
+        llm = CONFIG.get_llm()
+        native_error = ""
+        if bool(getattr(CONFIG, "LLM_SUPPORTS_STRUCTURED_OUTPUT", False)) and hasattr(
+            llm, "with_structured_output"
+        ):
+            try:
+                structured_llm = llm.with_structured_output(
+                    RAGQueryAnalysis, include_raw=True
+                )
+                result = structured_llm.invoke([prompt])
+                analysis = self._coerce_structured_query_analysis(result)
+                analysis = self._normalize_query_analysis(analysis)
+                return RAGQueryAnalysisInvocation(
+                    analysis=analysis,
+                    outcome="native_structured_success",
+                )
+            except Exception as exc:
+                native_error = type(exc).__name__
+                logger.info(
+                    "rag_query_analysis native_status=failed fallback=json reason=%s",
+                    native_error,
+                )
+
+        try:
+            response = llm.invoke([prompt])
+            content = self._extract_answer_text(response)
+            analysis = self._parse_query_analysis_json(content)
+            analysis = self._normalize_query_analysis(analysis)
+        except Exception as exc:
+            outcome = "json_failed_after_native" if native_error else "json_failed"
+            raise RAGQueryAnalysisInvocationError(outcome, exc) from exc
+
+        outcome = "json_fallback_success" if native_error else "json_success"
+        invocation = RAGQueryAnalysisInvocation(
+            analysis=analysis,
+            outcome=outcome,
+        )
+        if native_error:
+            logger.info(
+                "rag_query_analysis native_status=failed json_status=ok reason=%s",
+                native_error,
+            )
+        return invocation
+
+    @classmethod
+    def _coerce_structured_query_analysis(cls, result: Any) -> RAGQueryAnalysis:
+        if not isinstance(result, dict):
+            raise ValueError("invalid_native_result")
+        if result.get("parsing_error") is not None:
+            raise ValueError("native_parsing_error")
+        parsed = result.get("parsed")
+        if parsed is None:
+            raise ValueError("native_parsed_none")
+        if isinstance(parsed, RAGQueryAnalysis):
+            return parsed
+        if isinstance(parsed, BaseModel):
+            parsed = parsed.model_dump()
+        if isinstance(parsed, dict):
+            cls._validate_query_analysis_payload(parsed)
+            return RAGQueryAnalysis.model_validate(parsed)
+        raise ValueError("invalid_native_parsed")
+
+    @classmethod
+    def _parse_query_analysis_json(cls, content: str) -> RAGQueryAnalysis:
+        parsed = json.loads(cls._strip_json_fences(content))
+        if not isinstance(parsed, dict) or not parsed:
+            raise ValueError("invalid_json_payload")
+        cls._validate_query_analysis_payload(parsed)
+        return RAGQueryAnalysis.model_validate(parsed)
+
+    @staticmethod
+    def _validate_query_analysis_payload(payload: Dict[str, Any]) -> None:
+        expected_keys = {
+            "is_repo_related",
+            "doc_retrieval_query",
+            "source_search_terms",
+            "reason",
+        }
+        if set(payload.keys()) != expected_keys:
+            raise ValueError("invalid_query_analysis_keys")
+
+    @classmethod
+    def _normalize_query_analysis(cls, analysis: RAGQueryAnalysis) -> RAGQueryAnalysis:
+        doc_retrieval_query = str(analysis.doc_retrieval_query or "").strip()[:500]
+        if analysis.is_repo_related and not doc_retrieval_query:
+            raise ValueError("missing_doc_retrieval_query")
+        return RAGQueryAnalysis(
+            is_repo_related=analysis.is_repo_related,
+            doc_retrieval_query=doc_retrieval_query,
+            source_search_terms=cls._normalize_source_search_terms(
+                analysis.source_search_terms
+            ),
+            reason=cls._bounded_diagnostic(analysis.reason),
+        )
+
+    @staticmethod
+    def _bounded_diagnostic(value: Any, limit: int = 300) -> str:
+        return str(value or "").strip()[:limit]
+
+    @classmethod
+    def _exception_diagnostic(cls, exc: Exception) -> str:
+        detail = str(exc).strip()
+        if detail:
+            return cls._bounded_diagnostic(f"{type(exc).__name__}:{detail}")
+        return cls._bounded_diagnostic(type(exc).__name__)
 
     def _check_intent_node(self, state: RAGState) -> RAGState:
         """Determine if question is repository-related."""
@@ -925,16 +1829,31 @@ class RAGAgent:
         original_question = state.get("original_question", state["question"])
         accumulated_docs: List[AccumulatedDoc] = state.get("accumulated_docs") or []
         retrieval_count = state.get("retrieval_count", 0)
+        wiki_rounds = state.get("wiki_retrieval_rounds", retrieval_count)
+        wiki_judge_calls = state.get("wiki_judge_calls", 0)
+        wiki_max_rounds = state.get("wiki_max_rounds", self.max_retrieval_attempts)
+        wiki_judge_max_calls = state.get(
+            "wiki_judge_max_calls", self.max_retrieval_attempts
+        )
 
-        if retrieval_count >= self.max_retrieval_attempts:
+        if wiki_judge_max_calls <= 0:
             return {
                 "is_sufficient": True,
-                "retrieval_count": retrieval_count + 1,
+                "messages": state["messages"]
+                + [SystemMessage(content="[Judge]: Skipped by retrieval budget")],
+            }
+
+        if wiki_rounds >= wiki_max_rounds or wiki_judge_calls >= wiki_judge_max_calls:
+            return {
+                "is_sufficient": True,
+                "retrieval_count": max(retrieval_count, wiki_rounds),
+                "wiki_judge_calls": wiki_judge_calls,
                 "messages": state["messages"]
                 + [
                     SystemMessage(
-                        content=f"[Judge]: Max attempts ({retrieval_count + 1}) reached, "
-                        f"using {len(accumulated_docs)} accumulated docs"
+                        content=f"[Judge]: Max budget reached (rounds={wiki_rounds}, "
+                        f"judge_calls={wiki_judge_calls}), using "
+                        f"{len(accumulated_docs)} accumulated docs"
                     )
                 ],
             }
@@ -944,6 +1863,7 @@ class RAGAgent:
             return {
                 "is_sufficient": False,
                 "retrieval_count": retrieval_count + 1,
+                "wiki_judge_calls": wiki_judge_calls,
                 "messages": state["messages"]
                 + [
                     SystemMessage(
@@ -954,21 +1874,32 @@ class RAGAgent:
 
         # Judge against the same parent-backed context used for generation.
         selected_docs = self._select_final_documents(
-            original_question, accumulated_docs, state.get("repo_dir", "")
+            original_question, accumulated_docs, state.get("repo_dir", ""), state
         )
-        context = self._build_context_from_docs(selected_docs)
+        wiki_context = self._build_context_from_docs(selected_docs)
+        if state.get("intent_type") == "mixed":
+            context = self._merge_context_sections(
+                intent_type="mixed",
+                wiki_context=wiki_context,
+                source_context=state.get("source_search_context", ""),
+                source_evidence_status=state.get("source_evidence_status", "not_run"),
+            )
+        else:
+            context = wiki_context
 
         prompt = self._create_judge_prompt(original_question, context)
         judgment = self._invoke_llm(prompt)
         is_sufficient = any(
             word in judgment.lower() for word in ["yes", "sufficient", "enough"]
         )
+        next_judge_calls = wiki_judge_calls + 1
 
         if not is_sufficient:
             # Documents insufficient, retry with larger k
             return {
                 "is_sufficient": False,
                 "retrieval_count": retrieval_count + 1,
+                "wiki_judge_calls": next_judge_calls,
                 "messages": state["messages"]
                 + [
                     SystemMessage(
@@ -981,6 +1912,7 @@ class RAGAgent:
         return {
             "is_sufficient": True,
             "retrieval_count": retrieval_count + 1,
+            "wiki_judge_calls": next_judge_calls,
             "messages": state["messages"]
             + [
                 SystemMessage(
@@ -995,9 +1927,20 @@ class RAGAgent:
         question = state["question"]
         repo_dir = state["repo_dir"]
         retrieval_count = state.get("retrieval_count", 0)
+        wiki_retrieval_k = state.get("wiki_retrieval_k", self.retrieval_k)
+        wiki_dense_cap = state.get(
+            "wiki_dense_candidate_cap",
+            self.retrieval_k * max(1, self.max_retrieval_attempts),
+        )
+        wiki_bm25_cap = state.get(
+            "wiki_bm25_candidate_cap",
+            self.retrieval_k * max(1, self.max_retrieval_attempts),
+        )
 
         # Scale k based on retrieval round: k, 2k, 3k, ...
-        current_k = self.retrieval_k * (retrieval_count + 1)
+        current_k = wiki_retrieval_k * (retrieval_count + 1)
+        if wiki_dense_cap:
+            current_k = min(current_k, wiki_dense_cap)
         if self.mode == "fast" and repo_dir in self.repo_parent_stores:
             # Child chunks are retrieval candidates, but generation consumes
             # unique parents. Overfetch children so duplicate parent hits do not
@@ -1046,6 +1989,8 @@ class RAGAgent:
             bm25_skipped_reason = self.repo_bm25_status.get(repo_dir) or "unavailable"
         else:
             bm25_k = current_k * self.bm25_top_k_multiplier
+            if wiki_bm25_cap:
+                bm25_k = min(bm25_k, wiki_bm25_cap)
             try:
                 bm25_results = self.repo_bm25_indexes[repo_dir].search(
                     question, k=bm25_k
@@ -1077,12 +2022,11 @@ class RAGAgent:
         current_docs = self._unique_documents_by_identity(new_accumulated_docs)
         candidate_count = len(new_accumulated_docs)
         unique_child_count = len(current_docs)
-        fused_count = len(self._rrf_fusion(new_accumulated_docs))
 
         logger.info(
             "rag_retrieve round=%s dense_k=%s bm25_k=%s dense_count=%s bm25_count=%s "
             "candidate_count=%s unique_child_count=%s hybrid_enabled=%s "
-            "bm25_available=%s bm25_skipped_reason=%s fused_count=%s",
+            "bm25_available=%s bm25_skipped_reason=%s",
             retrieval_count,
             current_k,
             bm25_k,
@@ -1093,19 +2037,19 @@ class RAGAgent:
             self.hybrid_retrieval_enabled,
             bm25_available,
             bm25_skipped_reason,
-            fused_count,
         )
 
         return {
             "documents": current_docs,
             "accumulated_docs": new_accumulated_docs,
+            "wiki_retrieval_rounds": state.get("wiki_retrieval_rounds", 0) + 1,
             "messages": state["messages"]
             + [
                 SystemMessage(
                     content=(
                         f"[Retrieve]: round={retrieval_count} dense={len(docs_with_scores)} "
                         f"bm25={len(bm25_results)} candidates={candidate_count} "
-                        f"unique_children={unique_child_count} fused={fused_count}"
+                        f"unique_children={unique_child_count}"
                     )
                 )
             ],
@@ -1139,12 +2083,6 @@ class RAGAgent:
             or metadata.get("absolute_source")
             or str(id(doc))  # Fallback to object id
         )
-
-    def _fallback_search_with_score(
-        self, question: str, k: int = 3
-    ) -> List[Tuple[Document, float]]:
-        """Deprecated: API requests must never fall back across repositories."""
-        return []
 
     def _rrf_fusion(
         self, accumulated_docs: List[AccumulatedDoc]
@@ -1225,29 +2163,12 @@ class RAGAgent:
     def _normalize_retrieval_candidates(
         self, accumulated_docs: List[AccumulatedDoc]
     ) -> List[RetrievalCandidate]:
-        candidates: List[RetrievalCandidate] = []
-        legacy_rounds: Dict[int, List[Tuple[Document, float]]] = defaultdict(list)
         for item in accumulated_docs:
-            if isinstance(item, RetrievalCandidate):
-                candidates.append(item)
-            else:
-                doc, score, round_num = item
-                legacy_rounds[int(round_num)].append((doc, float(score)))
-
-        for round_num, docs_with_scores in legacy_rounds.items():
-            docs_with_scores.sort(key=lambda value: value[1], reverse=True)
-            for rank, (doc, score) in enumerate(docs_with_scores, start=1):
-                candidates.append(
-                    RetrievalCandidate(
-                        document=doc,
-                        raw_score=score,
-                        retriever="dense",
-                        round_num=round_num,
-                        rank=rank,
-                        identity=self._get_doc_source(doc),
-                    )
+            if not isinstance(item, RetrievalCandidate):
+                raise TypeError(
+                    "accumulated_docs must contain RetrievalCandidate items"
                 )
-        return candidates
+        return list(accumulated_docs)
 
     def _get_cross_encoder(self) -> CrossEncoder:
         """Lazy-load the CrossEncoder model."""
@@ -1257,7 +2178,10 @@ class RAGAgent:
         return self._cross_encoder
 
     def _rerank_with_cross_encoder(
-        self, question: str, docs_with_scores: List[Tuple[Document, float]]
+        self,
+        question: str,
+        docs_with_scores: List[Tuple[Document, float]],
+        rerank_top_n: Optional[int] = None,
     ) -> List[Tuple[Document, float]]:
         """Rerank documents using Cross-Encoder for fine-grained relevance scoring.
 
@@ -1279,8 +2203,9 @@ class RAGAgent:
             return docs_with_scores
 
         # Take top-N candidates for reranking (cross-encoder is expensive)
-        candidates = docs_with_scores[: self.rerank_top_n]
-        fallback_candidates = docs_with_scores[self.rerank_top_n :]
+        top_n = self.rerank_top_n if rerank_top_n is None else max(0, rerank_top_n)
+        candidates = docs_with_scores[:top_n]
+        fallback_candidates = docs_with_scores[top_n:]
 
         # Prepare query-document pairs for cross-encoder
         pairs = [(question, doc.page_content) for doc, _ in candidates]
@@ -1320,6 +2245,20 @@ class RAGAgent:
             metadata["expanded_from_parent_id"] = expanded_from_parent_id
         return Document(page_content=str(parent.get("text") or ""), metadata=metadata)
 
+    @staticmethod
+    def _build_parent_neighbor_index(
+        parent_store: Dict[str, Dict[str, Any]],
+    ) -> Dict[Tuple[str, int], str]:
+        index: Dict[Tuple[str, int], str] = {}
+        for parent_id, parent in parent_store.items():
+            source_path = str(parent.get("source_path") or "")
+            try:
+                parent_index = int(parent.get("parent_index"))
+            except (TypeError, ValueError):
+                continue
+            index[(source_path, parent_index)] = parent_id
+        return index
+
     def _neighbor_parent_ids(
         self, repo_dir: str, parent: Dict[str, Any]
     ) -> Tuple[str, str]:
@@ -1330,21 +2269,18 @@ class RAGAgent:
         except (TypeError, ValueError):
             return "", ""
 
-        previous_id = ""
-        next_id = ""
-        for candidate_id, candidate in parent_store.items():
-            if candidate.get("source_path") != source_path:
-                continue
-            try:
-                candidate_index = int(candidate.get("parent_index"))
-            except (TypeError, ValueError):
-                continue
-            if candidate_index == parent_index - 1:
-                previous_id = candidate_id
-            elif candidate_index == parent_index + 1:
-                next_id = candidate_id
+        neighbor_index = self.repo_parent_neighbor_indexes.get(repo_dir)
+        if neighbor_index is None or self.repo_parent_neighbor_store_ids.get(
+            repo_dir
+        ) != id(parent_store):
+            neighbor_index = self._build_parent_neighbor_index(parent_store)
+            self.repo_parent_neighbor_indexes[repo_dir] = neighbor_index
+            self.repo_parent_neighbor_store_ids[repo_dir] = id(parent_store)
 
-        return previous_id, next_id
+        return (
+            neighbor_index.get((str(source_path or ""), parent_index - 1), ""),
+            neighbor_index.get((str(source_path or ""), parent_index + 1), ""),
+        )
 
     @staticmethod
     def _log_parent_context_budget_skip(
@@ -1362,11 +2298,15 @@ class RAGAgent:
         )
 
     def _backfill_parent_documents(
-        self, repo_dir: str, docs_with_scores: List[Tuple[Document, float]]
+        self,
+        repo_dir: str,
+        docs_with_scores: List[Tuple[Document, float]],
+        final_top_k: Optional[int] = None,
     ) -> List[Document]:
+        top_k = self.final_top_k if final_top_k is None else max(0, final_top_k)
         parent_store = self.repo_parent_stores.get(repo_dir) or {}
         if not parent_store:
-            return [doc for doc, _ in docs_with_scores[: self.final_top_k]]
+            return [doc for doc, _ in docs_with_scores[:top_k]]
 
         selected: List[Document] = []
         seen_parent_ids = set()
@@ -1394,7 +2334,7 @@ class RAGAgent:
             selected.append(parent_doc)
             seen_parent_ids.add(parent_id)
             total_chars += parent_chars
-            if len(selected) >= self.final_top_k:
+            if len(selected) >= top_k:
                 break
 
         if not selected:
@@ -1450,6 +2390,7 @@ class RAGAgent:
         question: str,
         accumulated_docs: List[AccumulatedDoc],
         repo_dir: str = "",
+        state: Optional[RAGState] = None,
     ) -> List[Document]:
         """Select final documents for answer generation.
 
@@ -1469,54 +2410,519 @@ class RAGAgent:
             return []
 
         rrf_results = self._rrf_fusion(accumulated_docs)
-        reranked_results = self._rerank_with_cross_encoder(question, rrf_results)
-        return self._backfill_parent_documents(repo_dir, reranked_results)
+        rerank_top_n = (
+            state.get("wiki_rerank_top_n", self.rerank_top_n)
+            if state
+            else self.rerank_top_n
+        )
+        final_top_k = (
+            state.get("wiki_retrieval_k", self.final_top_k)
+            if state
+            else self.final_top_k
+        )
+        reranked_results = self._rerank_with_cross_encoder(
+            question, rrf_results, rerank_top_n=rerank_top_n
+        )
+        return self._backfill_parent_documents(
+            repo_dir, reranked_results, final_top_k=final_top_k
+        )
+
+    def _source_candidate_cache_key(
+        self, repo_dir: str, source_repo_path: Optional[str]
+    ) -> SourceCandidateCacheKey:
+        repo_key = str(repo_dir or "")
+        normalized_path = ""
+        snapshot_key = ""
+        if source_repo_path:
+            normalized_path = os.path.abspath(source_repo_path)
+            if os.path.isdir(source_repo_path):
+                snapshot_key = self.source_searcher.candidate_snapshot_key(
+                    normalized_path
+                )
+        return (repo_key, normalized_path, snapshot_key)
+
+    @staticmethod
+    def _coerce_source_candidate_cache_key(
+        value: Any,
+    ) -> Optional[SourceCandidateCacheKey]:
+        if not isinstance(value, (list, tuple)) or len(value) != 3:
+            return None
+        return (str(value[0] or ""), str(value[1] or ""), str(value[2] or ""))
+
+    def prepare_source_candidate_terms_with_key(
+        self, repo_dir: str, source_repo_path: Optional[str]
+    ) -> Tuple[SourceCandidateCacheKey, SourceCandidateTerms]:
+        cache_key = self._source_candidate_cache_key(repo_dir, source_repo_path)
+        repo_key, normalized_path, snapshot_key = cache_key
+        if not repo_key:
+            return cache_key, SourceCandidateTerms.empty("missing_repo_dir")
+
+        with self._source_candidate_terms_lock:
+            existing = self.repo_source_candidate_terms.get(cache_key)
+            if existing is not None:
+                return cache_key, existing
+
+            try:
+                candidates = self.source_searcher.build_candidate_terms(
+                    source_repo_path
+                )
+            except Exception as exc:
+                candidates = SourceCandidateTerms.empty(
+                    "failed",
+                    repo_path=normalized_path,
+                    snapshot_key=snapshot_key,
+                    diagnostics={"reason": type(exc).__name__},
+                )
+                logger.warning(
+                    "rag_source_candidates status=failed repo_dir=%s repo_path=%s "
+                    "reason=%s",
+                    repo_key,
+                    normalized_path,
+                    type(exc).__name__,
+                )
+            candidate_key = (
+                repo_key,
+                normalized_path,
+                candidates.snapshot_key or snapshot_key,
+            )
+            self.repo_source_candidate_terms[candidate_key] = candidates
+            return candidate_key, candidates
+
+    def prepare_source_candidate_terms(
+        self, repo_dir: str, source_repo_path: Optional[str]
+    ) -> SourceCandidateTerms:
+        _, candidates = self.prepare_source_candidate_terms_with_key(
+            repo_dir, source_repo_path
+        )
+        return candidates
+
+    def _source_candidate_terms_for_state(
+        self, state: RAGState
+    ) -> SourceCandidateTerms:
+        cache_key = self._coerce_source_candidate_cache_key(
+            state.get("source_candidate_cache_key")
+        )
+        if cache_key is None:
+            cache_key = self._source_candidate_cache_key(
+                state.get("repo_dir", ""), state.get("source_repo_path")
+            )
+        with self._source_candidate_terms_lock:
+            return self.repo_source_candidate_terms.get(
+                cache_key, SourceCandidateTerms.empty("not_built")
+            )
+
+    def _source_candidate_prompt_terms(self, state: RAGState) -> List[str]:
+        candidates = self._source_candidate_terms_for_state(state)
+        if not candidates.available:
+            return []
+        return self.source_searcher.select_candidate_terms(
+            candidates,
+            state.get("original_question", state["question"]),
+            self._get_history(state),
+        )
+
+    def _filter_source_terms_by_candidates(
+        self, state: RAGState, terms: Sequence[str]
+    ) -> List[str]:
+        cleaned_terms = [
+            str(term or "").strip() for term in terms or () if str(term or "").strip()
+        ]
+        candidates = self._source_candidate_terms_for_state(state)
+        if not candidates.available:
+            return cleaned_terms
+
+        allowed_terms = set(candidates.normalized_terms)
+        allowed_terms.update(
+            self.source_searcher.analyze_query_terms(
+                state.get("original_question", state["question"]), ""
+            ).strong_terms
+        )
+
+        filtered: List[str] = []
+        seen_terms = set()
+        for term in cleaned_terms:
+            if not self._source_term_allowed_by_candidates(term, allowed_terms):
+                continue
+            dedupe_key = term.lower()
+            if dedupe_key in seen_terms:
+                continue
+            seen_terms.add(dedupe_key)
+            filtered.append(term)
+        return filtered
+
+    def _filter_source_groups_by_candidates(
+        self, state: RAGState, query_groups: Sequence[SourceSearchQueryGroup]
+    ) -> List[SourceSearchQueryGroup]:
+        candidates = self._source_candidate_terms_for_state(state)
+        if not candidates.available:
+            return list(query_groups or ())
+
+        filtered_groups: List[SourceSearchQueryGroup] = []
+        for group in query_groups or ():
+            filtered_terms = self._filter_source_terms_by_candidates(
+                state, list(group.terms)
+            )
+            if not filtered_terms:
+                continue
+            filtered_groups.append(
+                SourceSearchQueryGroup(group.name, tuple(filtered_terms))
+            )
+        return filtered_groups
+
+    def _source_term_allowed_by_candidates(
+        self, term: str, allowed_terms: set[str]
+    ) -> bool:
+        normalized = SourceCodeSearcher._normalize_term(term)
+        if normalized in allowed_terms:
+            return True
+        term_info = self.source_searcher.analyze_query_terms(
+            "", "", rewrite_terms=[term]
+        )
+        term_variants = set(term_info.search_terms).union(
+            term_info.strong_terms, term_info.structured_terms
+        )
+        return bool(term_variants.intersection(allowed_terms))
+
+    @staticmethod
+    def _source_terms_searchable(term_info: Any) -> bool:
+        return bool(getattr(term_info, "search_terms", ())) and getattr(
+            term_info, "term_quality", ""
+        ) in {"strong", "effective_structured"}
+
+    @staticmethod
+    def _source_terms_salvageable(term_info: Any) -> bool:
+        return bool(getattr(term_info, "opaque_chinese_terms", ())) and getattr(
+            term_info, "term_quality", ""
+        ) in {"effective_opaque_chinese", "effective_structured"}
+
+    def _source_query_groups_searchable(
+        self, query_groups: Sequence[SourceSearchQueryGroup]
+    ) -> Tuple[bool, List[str], int]:
+        accepted_terms: List[str] = []
+        searchable_groups = 0
+        for group in query_groups or ():
+            term_info = self.source_searcher.analyze_query_terms(
+                "", "", rewrite_terms=list(group.terms)
+            )
+            if not self._source_terms_searchable(term_info):
+                continue
+            searchable_groups += 1
+            accepted_terms.extend(term_info.search_terms)
+        return bool(searchable_groups), accepted_terms, searchable_groups
+
+    def _log_source_gate(
+        self,
+        state: RAGState,
+        local_terms: Any,
+        planner_term_info: Any,
+        planner_terms: Sequence[str],
+        accepted_planner_terms: Sequence[str],
+        source_intent: bool,
+        intent_upgraded_by_planner: bool,
+        rewrite_status: str,
+        rewrite_reason: str,
+    ) -> None:
+        logger.info(
+            "rag_source_gate mode=%s repo_dir=%s source_intent=%s "
+            "intent_upgraded_by_planner=%s local_term_strength=%s "
+            "local_term_quality=%s local_structured_terms=%s local_opaque_terms=%s "
+            "planner_term_strength=%s planner_term_quality=%s planner_terms=%s "
+            "accepted_planner_terms=%s rewrite_status=%s rewrite_reason=%s",
+            self.mode,
+            state.get("repo_dir", ""),
+            source_intent,
+            intent_upgraded_by_planner,
+            getattr(local_terms, "term_strength", "empty"),
+            getattr(local_terms, "term_quality", "empty"),
+            SourceCodeSearcher._loggable_terms(
+                list(getattr(local_terms, "structured_terms", ()))
+            ),
+            SourceCodeSearcher._loggable_terms(
+                list(getattr(local_terms, "opaque_chinese_terms", ()))
+            ),
+            getattr(planner_term_info, "term_strength", "empty"),
+            getattr(planner_term_info, "term_quality", "empty"),
+            SourceCodeSearcher._loggable_terms(list(planner_terms or ())),
+            SourceCodeSearcher._loggable_terms(list(accepted_planner_terms or ())),
+            rewrite_status,
+            rewrite_reason,
+        )
+
+    def _maybe_salvage_source_search(
+        self,
+        *,
+        state: RAGState,
+        result: Any,
+        source_intent: bool,
+        base_source_intent: bool,
+        local_terms: Any,
+        planner_terms: Sequence[str],
+        planner_term_info: Any,
+        planner_terms_used: bool,
+        first_rewrite_status: str,
+        salvage_allowed: bool = True,
+        source_limits: Optional[SourceSearchLimits] = None,
+    ) -> Tuple[Any, str, int, int]:
+        if not isinstance(getattr(result, "diagnostics", None), dict):
+            return result, first_rewrite_status, 0, 0
+
+        result.diagnostics.setdefault("salvage_attempted", False)
+        result.diagnostics.setdefault("salvage_strategy", "none")
+        result.diagnostics.setdefault("salvage_status", "not_run")
+
+        if (
+            result.status != "no_matches"
+            or not source_intent
+            or not salvage_allowed
+            or first_rewrite_status != "skipped"
+            or not self._source_terms_salvageable(local_terms)
+        ):
+            return result, first_rewrite_status, 0, 0
+
+        salvage_strategy = "none"
+        salvage_status = "not_run"
+        salvage_result = None
+        salvage_rewrite_status = first_rewrite_status
+        salvage_rewrite_count = 0
+
+        if (
+            not planner_terms_used
+            and planner_terms
+            and self._source_terms_searchable(planner_term_info)
+        ):
+            salvage_strategy = "planner"
+            salvage_rewrite_status = "salvaged_planner"
+            search_kwargs = {
+                "rewritten_question": "",
+                "rewrite_terms": list(planner_terms),
+                "rewrite_status": salvage_rewrite_status,
+                "repo_dir": state.get("repo_dir", ""),
+                "source_search_requested": source_intent,
+            }
+            if source_limits is not None:
+                search_kwargs["limits"] = source_limits
+            salvage_result = self.source_searcher.search(
+                state.get("original_question", state["question"]),
+                state.get("source_repo_path"),
+                **search_kwargs,
+            )
+            salvage_status = salvage_result.status
+        elif base_source_intent:
+            salvage_strategy = "rewrite"
+            salvage_rewrite_count = 1
+            rewrite_query, salvage_terms, salvage_groups, rewrite_error = (
+                self._rewrite_source_search_query(state)
+            )
+            salvage_term_info = self.source_searcher.analyze_query_terms(
+                "", "", rewrite_terms=salvage_terms
+            )
+            groups_searchable, group_terms, group_count = (
+                self._source_query_groups_searchable(salvage_groups)
+            )
+            if groups_searchable:
+                salvage_rewrite_status = "salvaged_rewrite"
+                search_kwargs = {
+                    "rewritten_question": "",
+                    "rewrite_status": salvage_rewrite_status,
+                    "repo_dir": state.get("repo_dir", ""),
+                    "source_search_requested": source_intent,
+                }
+                if source_limits is not None:
+                    search_kwargs["limits"] = source_limits
+                salvage_result = self.source_searcher.search_many(
+                    state.get("original_question", state["question"]),
+                    state.get("source_repo_path"),
+                    salvage_groups,
+                    **search_kwargs,
+                )
+                salvage_status = salvage_result.status
+            elif self._source_terms_searchable(salvage_term_info):
+                salvage_rewrite_status = "salvaged_rewrite"
+                search_kwargs = {
+                    "rewritten_question": "",
+                    "rewrite_terms": list(salvage_terms),
+                    "rewrite_status": salvage_rewrite_status,
+                    "repo_dir": state.get("repo_dir", ""),
+                    "source_search_requested": source_intent,
+                }
+                if source_limits is not None:
+                    search_kwargs["limits"] = source_limits
+                salvage_result = self.source_searcher.search(
+                    state.get("original_question", state["question"]),
+                    state.get("source_repo_path"),
+                    **search_kwargs,
+                )
+                salvage_status = salvage_result.status
+            else:
+                salvage_status = "failed" if rewrite_error else "no_query_terms"
+            logger.info(
+                "rag_source_salvage_rewrite mode=%s repo_dir=%s query_chars=%s "
+                "terms=%s accepted_terms=%s query_groups=%s "
+                "accepted_group_terms=%s status=%s",
+                self.mode,
+                state.get("repo_dir", ""),
+                len(rewrite_query),
+                len(salvage_terms),
+                len(salvage_term_info.search_terms),
+                group_count,
+                len(group_terms),
+                salvage_status,
+            )
+
+        final_result = salvage_result or result
+        final_result.diagnostics["salvage_attempted"] = True
+        final_result.diagnostics["salvage_strategy"] = salvage_strategy
+        final_result.diagnostics["salvage_status"] = salvage_status
+
+        logger.info(
+            "rag_source_salvage attempted=True strategy=%s status=%s mode=%s "
+            "repo_dir=%s first_status=%s first_rewrite_status=%s",
+            salvage_strategy,
+            salvage_status,
+            self.mode,
+            state.get("repo_dir", ""),
+            result.status,
+            first_rewrite_status,
+        )
+
+        return final_result, salvage_rewrite_status, 1, salvage_rewrite_count
 
     def _source_search_node(self, state: RAGState) -> RAGState:
         original_question = state.get("original_question", state["question"])
         rewritten_question = state.get("question", "")
-        original_has_source_intent = should_search_source(original_question)
+        planner_success = state.get("query_analysis_status", "not_run") == "ok"
+        source_rewritten_question = "" if planner_success else rewritten_question
+        gate_active = state.get("intent_gate_status") == "ok"
+        gate_source_requested = gate_active and state.get("source_budget") != "none"
+        if gate_active and not gate_source_requested:
+            logger.info(
+                "rag_source_gate mode=%s repo_dir=%s source_intent=False "
+                "intent_upgraded_by_planner=False local_term_strength=empty "
+                "local_term_quality=empty local_structured_terms=[] "
+                "local_opaque_terms=[] planner_term_strength=empty "
+                "planner_term_quality=empty planner_terms=[] accepted_planner_terms=[] "
+                "rewrite_status=skipped rewrite_reason=source_budget_none",
+                self.mode,
+                state.get("repo_dir", ""),
+            )
+            source_evidence = {
+                "snippets": [],
+                "context": "",
+                "code_references": [],
+                "budget": state.get("source_budget", "none"),
+                "status": "skipped",
+                "diagnostics": {"reason": "source_budget_none"},
+            }
+            return {
+                "source_search_needed": False,
+                "source_search_context": "",
+                "source_search_status": "skipped",
+                "source_evidence_status": "skipped",
+                "source_evidence": source_evidence,
+                "code_references": [],
+                "messages": state["messages"]
+                + [
+                    SystemMessage(
+                        content="[SourceSearch]: status=skipped needed=False snippets=0 rewrite=skipped"
+                    )
+                ],
+            }
+
+        base_source_intent = should_search_source(original_question)
+        planner_terms = self._filter_source_terms_by_candidates(
+            state, state.get("query_analysis_source_search_terms", [])
+        )
+        local_terms = self.source_searcher.analyze_query_terms(
+            original_question, source_rewritten_question
+        )
+        planner_term_info = self.source_searcher.analyze_query_terms(
+            "", "", rewrite_terms=planner_terms
+        )
+        planner_terms_searchable = self._source_terms_searchable(planner_term_info)
+        intent_upgraded_by_planner = (
+            planner_success
+            and bool(state.get("is_repo_related", False))
+            and planner_terms_searchable
+            and has_source_detail_wording(original_question)
+            and not base_source_intent
+        )
+        source_intent = (
+            gate_source_requested or base_source_intent or intent_upgraded_by_planner
+        )
         rewrite_query = ""
         rewrite_terms: List[str] = []
+        rewrite_groups: List[SourceSearchQueryGroup] = []
         rewrite_status = "not_attempted"
         rewrite_reason = ""
+        accepted_planner_terms: List[str] = []
+        rewrite_count = 0
+        rewrite_allowed = not gate_active or state.get(
+            "source_rewrite_count", 0
+        ) < state.get("source_rewrite_max_calls", 1)
+        salvage_allowed = not gate_active or state.get(
+            "source_salvage_count", 0
+        ) < state.get("source_salvage_max_calls", 1)
+        source_limits = self._source_limits_for_state(state)
 
-        if original_has_source_intent:
-            local_terms = self.source_searcher.analyze_query_terms(
-                original_question, rewritten_question
-            )
-            if local_terms.term_strength in {"empty", "weak"}:
-                rewrite_status = "attempted"
-                rewrite_query, rewrite_terms, rewrite_error = (
-                    self._rewrite_source_search_query(state)
-                )
-                if rewrite_error:
-                    rewrite_reason = rewrite_error
-                rewrite_term_info = self.source_searcher.analyze_query_terms(
-                    "", "", rewrite_terms=rewrite_terms
-                )
-                if rewrite_term_info.term_strength in {"effective", "strong"}:
-                    rewrite_status = "used"
-                    rewrite_reason = rewrite_term_info.term_strength
+        if source_intent:
+            if local_terms.term_quality == "strong":
+                rewrite_reason = "local_terms_strong"
+                rewrite_status = "skipped"
+            elif planner_success and planner_terms_searchable:
+                rewrite_terms = list(planner_terms or [])
+                accepted_planner_terms = list(planner_term_info.search_terms)
+                rewrite_status = "used"
+                rewrite_reason = f"planner_terms_{planner_term_info.term_quality}"
+            elif local_terms.term_quality == "effective_structured":
+                rewrite_reason = "local_terms_effective_structured"
+                rewrite_status = "skipped"
+            else:
+                group_terms: List[str] = []
+                if rewrite_allowed:
+                    rewrite_count = 1
+                    rewrite_status = "attempted"
+                    rewrite_query, rewrite_terms, rewrite_groups, rewrite_error = (
+                        self._rewrite_source_search_query(state)
+                    )
+                    rewrite_term_info = self.source_searcher.analyze_query_terms(
+                        "", "", rewrite_terms=rewrite_terms
+                    )
+                    groups_searchable, group_terms, group_count = (
+                        self._source_query_groups_searchable(rewrite_groups)
+                    )
+                    if rewrite_error:
+                        rewrite_reason = rewrite_error
+                    if groups_searchable:
+                        rewrite_status = "used"
+                        rewrite_reason = f"query_groups_{group_count}"
+                    elif self._source_terms_searchable(rewrite_term_info):
+                        rewrite_status = "used"
+                        rewrite_reason = rewrite_term_info.term_quality
+                    else:
+                        rewrite_terms = []
+                        rewrite_groups = []
+                        rewrite_status = "failed" if rewrite_error else "empty"
+                        if not rewrite_reason:
+                            rewrite_reason = rewrite_term_info.term_quality
                 else:
-                    rewrite_terms = []
-                    rewrite_status = "failed" if rewrite_error else "empty"
-                    if not rewrite_reason:
-                        rewrite_reason = rewrite_term_info.term_strength
+                    rewrite_status = "skipped"
+                    rewrite_reason = "source_rewrite_budget_exhausted"
+
+            if rewrite_status in {"used", "empty"} and planner_success:
                 logger.info(
-                    "rag_source_rewrite status=%s reason=%s mode=%s repo_dir=%s "
-                    "query_chars=%s terms=%s accepted_terms=%s",
+                    "rag_source_rewrite status=%s reason=%s planner=ok mode=%s "
+                    "repo_dir=%s query_chars=%s terms=%s query_groups=%s "
+                    "accepted_terms=%s",
                     rewrite_status,
                     rewrite_reason,
                     self.mode,
                     state.get("repo_dir", ""),
                     len(rewrite_query),
                     len(rewrite_terms),
-                    len(rewrite_term_info.search_terms),
+                    len(rewrite_groups),
+                    len(accepted_planner_terms or rewrite_terms),
                 )
-            else:
-                rewrite_reason = f"local_terms_{local_terms.term_strength}"
-                rewrite_status = "skipped"
+            elif rewrite_status == "skipped":
                 logger.info(
                     "rag_source_rewrite status=skipped reason=%s mode=%s repo_dir=%s "
                     "question_chars=%s rewritten_chars=%s",
@@ -1524,7 +2930,20 @@ class RAGAgent:
                     self.mode,
                     state.get("repo_dir", ""),
                     len(original_question),
-                    len(rewritten_question),
+                    len(source_rewritten_question),
+                )
+            else:
+                logger.info(
+                    "rag_source_rewrite status=%s reason=%s mode=%s repo_dir=%s "
+                    "query_chars=%s terms=%s query_groups=%s accepted_terms=%s",
+                    rewrite_status,
+                    rewrite_reason,
+                    self.mode,
+                    state.get("repo_dir", ""),
+                    len(rewrite_query),
+                    len(rewrite_terms),
+                    len(rewrite_groups),
+                    len(group_terms if rewrite_groups else rewrite_terms),
                 )
         else:
             rewrite_reason = "source_search_not_requested"
@@ -1536,22 +2955,100 @@ class RAGAgent:
                 self.mode,
                 state.get("repo_dir", ""),
                 len(original_question),
-                len(rewritten_question),
+                len(source_rewritten_question),
             )
 
-        result = self.source_searcher.search(
-            original_question,
-            state.get("source_repo_path"),
-            rewritten_question=rewritten_question if original_has_source_intent else "",
-            rewrite_terms=rewrite_terms,
-            rewrite_status=rewrite_status,
-            repo_dir=state.get("repo_dir", ""),
+        self._log_source_gate(
+            state,
+            local_terms,
+            planner_term_info,
+            planner_terms,
+            accepted_planner_terms,
+            source_intent,
+            intent_upgraded_by_planner,
+            rewrite_status,
+            rewrite_reason,
         )
+
+        if rewrite_groups:
+            search_kwargs = {
+                "rewritten_question": (
+                    source_rewritten_question if source_intent else ""
+                ),
+                "rewrite_status": rewrite_status,
+                "repo_dir": state.get("repo_dir", ""),
+                "source_search_requested": source_intent,
+            }
+            if source_limits is not None:
+                search_kwargs["limits"] = source_limits
+            result = self.source_searcher.search_many(
+                original_question,
+                state.get("source_repo_path"),
+                rewrite_groups,
+                **search_kwargs,
+            )
+        else:
+            search_kwargs = {
+                "rewritten_question": (
+                    source_rewritten_question if source_intent else ""
+                ),
+                "rewrite_terms": rewrite_terms,
+                "rewrite_status": rewrite_status,
+                "repo_dir": state.get("repo_dir", ""),
+                "source_search_requested": source_intent,
+            }
+            if source_limits is not None:
+                search_kwargs["limits"] = source_limits
+            result = self.source_searcher.search(
+                original_question,
+                state.get("source_repo_path"),
+                **search_kwargs,
+            )
+        result, rewrite_status, salvage_count, salvage_rewrite_count = (
+            self._maybe_salvage_source_search(
+                state=state,
+                result=result,
+                source_intent=source_intent,
+                base_source_intent=base_source_intent,
+                local_terms=local_terms,
+                planner_terms=planner_terms,
+                planner_term_info=planner_term_info,
+                planner_terms_used=bool(accepted_planner_terms),
+                first_rewrite_status=rewrite_status,
+                salvage_allowed=salvage_allowed,
+                source_limits=source_limits,
+            )
+        )
+        source_evidence_status = self._normalize_source_evidence_status(result)
+        code_references = self._code_references_from_snippets(
+            result.snippets,
+            branch=state.get("source_repo_branch", ""),
+            commit=state.get("source_repo_commit", ""),
+        )
+        source_context = self._with_code_reference_labels(
+            result.context, code_references
+        )
+        source_evidence = {
+            "snippets": list(result.snippets),
+            "context": source_context,
+            "code_references": code_references,
+            "budget": state.get("source_budget", "high" if source_intent else "none"),
+            "status": source_evidence_status,
+            "diagnostics": self._source_diagnostics_for_evidence(result),
+        }
         reason = f" reason={result.reason}" if result.reason else ""
         return {
             "source_search_needed": result.needed,
-            "source_search_context": result.context,
+            "source_search_context": source_context,
             "source_search_status": result.status,
+            "source_evidence_status": source_evidence_status,
+            "source_evidence": source_evidence,
+            "code_references": code_references,
+            "source_rewrite_count": state.get("source_rewrite_count", 0)
+            + rewrite_count
+            + salvage_rewrite_count,
+            "source_salvage_count": state.get("source_salvage_count", 0)
+            + salvage_count,
             "messages": state["messages"]
             + [
                 SystemMessage(
@@ -1566,16 +3063,18 @@ class RAGAgent:
 
     def _rewrite_source_search_query(
         self, state: RAGState
-    ) -> Tuple[str, List[str], str]:
+    ) -> Tuple[str, List[str], List[SourceSearchQueryGroup], str]:
         original_question = state.get("original_question", state["question"])
         repo_name = state.get("repo_name", "")
         repo_dir = state.get("repo_dir", "")
         started = time.perf_counter()
+        candidate_prompt_terms = self._source_candidate_prompt_terms(state)
         try:
             prompt = self._create_source_search_rewrite_prompt(
                 original_question,
                 repo_name,
                 self._get_history(state),
+                candidate_terms=candidate_prompt_terms,
             )
             payload = self._parse_source_search_rewrite(self._invoke_llm(prompt))
         except Exception as exc:
@@ -1591,33 +3090,113 @@ class RAGAgent:
                 len(original_question),
                 elapsed_ms,
             )
-            return "", [], reason
+            return "", [], [], reason
         query = payload.get("query", "")
-        terms = payload.get("terms", [])
+        terms = self._filter_source_terms_by_candidates(state, payload.get("terms", []))
+        query_groups = [
+            SourceSearchQueryGroup(
+                name=str(group.get("name") or ""),
+                terms=tuple(group.get("terms") or ()),
+            )
+            for group in payload.get("queries", [])
+            if isinstance(group, dict)
+        ]
+        query_groups = self._filter_source_groups_by_candidates(state, query_groups)
+        if query_groups:
+            terms = [term for group in query_groups for term in group.terms]
         elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
         logger.info(
             "rag_source_rewrite status=attempted mode=%s repo_dir=%s repo_name=%s "
-            "question_chars=%s query_chars=%s terms=%s elapsed_ms=%s",
+            "question_chars=%s query_chars=%s terms=%s query_groups=%s "
+            "candidate_terms=%s elapsed_ms=%s",
             self.mode,
             repo_dir,
             repo_name,
             len(original_question),
             len(query),
             len(terms),
+            len(query_groups),
+            len(candidate_prompt_terms),
             elapsed_ms,
         )
-        return query, terms, ""
+        return query, terms, query_groups, ""
 
     @classmethod
     def _parse_source_search_rewrite(cls, content: str) -> Dict[str, Any]:
         parsed = json.loads(cls._strip_json_fences(content))
         if not isinstance(parsed, dict):
-            return {"query": "", "terms": []}
+            return {"query": "", "terms": [], "queries": []}
 
         query = str(parsed.get("query") or "").strip()[:300]
+        queries = cls._normalize_source_search_query_groups(parsed.get("queries"))
+        terms = cls._normalize_source_search_terms(parsed.get("terms"))
+        if queries:
+            terms = cls._flatten_source_search_query_terms(queries)
+        return {
+            "query": query,
+            "terms": terms,
+            "queries": queries,
+        }
+
+    @classmethod
+    def _normalize_source_search_query_groups(
+        cls, raw_queries: Any
+    ) -> List[Dict[str, Any]]:
+        groups: List[Dict[str, Any]] = []
+        used_names = set()
+        remaining_terms = cls.SOURCE_SEARCH_REWRITE_MAX_TERMS
+        if not isinstance(raw_queries, list):
+            return groups
+
+        for raw_group in raw_queries:
+            if not isinstance(raw_group, dict):
+                continue
+            if len(groups) >= cls.SOURCE_SEARCH_REWRITE_MAX_GROUPS:
+                break
+            if remaining_terms <= 0:
+                break
+            terms = cls._normalize_source_search_terms(
+                raw_group.get("terms"),
+                limit=min(cls.SOURCE_SEARCH_REWRITE_MAX_GROUP_TERMS, remaining_terms),
+            )
+            if not terms:
+                continue
+            name = cls._normalize_source_search_group_name(
+                raw_group.get("name"), len(groups) + 1
+            )
+            dedupe_name = name.lower()
+            if dedupe_name in used_names:
+                name = f"{name}_{len(groups) + 1}"
+                dedupe_name = name.lower()
+            used_names.add(dedupe_name)
+            groups.append({"name": name, "terms": terms})
+            remaining_terms -= len(terms)
+        return groups
+
+    @staticmethod
+    def _normalize_source_search_group_name(raw_name: Any, index: int) -> str:
+        name = str(raw_name or "").strip().lower()
+        name = re.sub(r"[^a-z0-9_]+", "_", name)
+        name = re.sub(r"_+", "_", name).strip("_")
+        return (name or f"query_{index}")[:40]
+
+    @staticmethod
+    def _flatten_source_search_query_terms(
+        groups: Sequence[Dict[str, Any]],
+    ) -> List[str]:
+        terms: List[str] = []
+        for group in groups:
+            for term in group.get("terms", []):
+                terms.append(str(term))
+        return terms
+
+    @classmethod
+    def _normalize_source_search_terms(
+        cls, raw_terms: Any, *, limit: Optional[int] = None
+    ) -> List[str]:
         terms: List[str] = []
         seen_terms = set()
-        raw_terms = parsed.get("terms")
+        max_terms = limit or cls.SOURCE_SEARCH_REWRITE_MAX_TERMS
         if isinstance(raw_terms, list):
             for term in raw_terms:
                 cleaned = str(term or "").strip()
@@ -1629,9 +3208,9 @@ class RAGAgent:
                     continue
                 seen_terms.add(dedupe_key)
                 terms.append(cleaned)
-                if len(terms) >= cls.SOURCE_SEARCH_REWRITE_MAX_TERMS:
+                if len(terms) >= max_terms:
                     break
-        return {"query": query, "terms": terms}
+        return terms
 
     @staticmethod
     def _strip_json_fences(content: str) -> str:
@@ -1682,6 +3261,256 @@ class RAGAgent:
             "Direct source-code context:\n"
             f"{source_context}"
         )
+
+    @staticmethod
+    def _source_downgrade_note(status: str) -> str:
+        if status == "insufficient_no_terms":
+            return (
+                "Source evidence note: direct source-code search was requested, "
+                "but no specific searchable code, path, symbol, or business terms "
+                "were available after filtering."
+            )
+        if status == "insufficient_no_matches":
+            return (
+                "Source evidence note: local source-code search ran, but no direct "
+                "matching source snippets were found."
+            )
+        if status == "insufficient_clone_missing":
+            return (
+                "Source evidence note: direct source-code search was requested, "
+                "but the local cloned repository was unavailable."
+            )
+        if status == "insufficient_disabled":
+            return (
+                "Source evidence note: direct source-code search was requested, "
+                "but source search is disabled."
+            )
+        if status == "insufficient_error":
+            return (
+                "Source evidence note: direct source-code search was requested, "
+                "but source search failed before usable source evidence was found."
+            )
+        return ""
+
+    @classmethod
+    def _merge_context_sections(
+        cls,
+        *,
+        intent_type: str,
+        wiki_context: str,
+        source_context: str,
+        source_evidence_status: str,
+    ) -> str:
+        sections: List[str] = []
+        source_note = cls._source_downgrade_note(source_evidence_status)
+
+        if intent_type in {"source", "mixed"} and source_context:
+            sections.append(f"Direct source-code context:\n{source_context}")
+        if wiki_context:
+            heading = "Wiki documentation context"
+            if intent_type == "source":
+                heading = "Fallback wiki documentation context"
+            sections.append(f"{heading}:\n{wiki_context}")
+        if intent_type in {"source", "mixed"} and source_note:
+            sections.append(source_note)
+        return "\n\n".join(sections)
+
+    @staticmethod
+    def _normalize_source_evidence_status(result: Any) -> str:
+        status = str(getattr(result, "status", "") or "")
+        if status == "ok" and getattr(result, "snippets", None):
+            return "sufficient"
+        if status == "skipped":
+            return "skipped"
+        if status == "no_query_terms":
+            return "insufficient_no_terms"
+        if status == "no_matches":
+            return "insufficient_no_matches"
+        if status == "unavailable":
+            return "insufficient_clone_missing"
+        if status == "disabled":
+            return "insufficient_disabled"
+        if status == "error":
+            return "insufficient_error"
+        if status == "ok":
+            return "insufficient_no_matches"
+        return "insufficient_error" if status else "not_run"
+
+    @staticmethod
+    def _code_references_from_snippets(
+        snippets: Sequence[Any], *, branch: str = "", commit: str = ""
+    ) -> List[RAGCodeReference]:
+        references: List[RAGCodeReference] = []
+        seen = set()
+        branch = str(branch or "")
+        commit = str(commit or "")
+        for snippet in snippets or ():
+            path = str(getattr(snippet, "path", "") or "").replace("\\", "/").strip()
+            try:
+                start_line = int(getattr(snippet, "start_line", 0) or 0)
+                end_line = int(getattr(snippet, "end_line", 0) or 0)
+            except (TypeError, ValueError):
+                continue
+            if not path or start_line <= 0 or end_line <= 0:
+                continue
+            key = (path, start_line, end_line)
+            if key in seen:
+                continue
+            seen.add(key)
+            references.append(
+                RAGCodeReference(
+                    id=f"C{len(references) + 1}",
+                    path=path,
+                    start_line=start_line,
+                    end_line=end_line,
+                    symbol=str(getattr(snippet, "symbol", "") or ""),
+                    kind=str(getattr(snippet, "kind", "") or ""),
+                    branch=branch,
+                    source_branch=branch,
+                    commit=commit,
+                )
+            )
+        return references
+
+    @staticmethod
+    def _with_code_reference_labels(
+        source_context: str, code_references: Sequence[RAGCodeReference]
+    ) -> str:
+        if not source_context or not code_references:
+            return source_context
+        lines = ["Code reference labels:"]
+        for ref in code_references:
+            symbol = f" {ref.symbol}" if ref.symbol else ""
+            lines.append(
+                f"[{ref.id}] {ref.path}:{ref.start_line}-{ref.end_line}{symbol}"
+            )
+        return "\n".join(lines) + "\n\n" + source_context
+
+    def _source_limits_for_state(self, state: RAGState) -> Optional[SourceSearchLimits]:
+        if state.get("intent_gate_status") != "ok":
+            return None
+        source_budget = state.get("source_budget", "none")
+        if source_budget == "none":
+            return None
+        base = self._base_source_limits()
+        return SourceSearchLimits(
+            enabled=base.enabled,
+            max_scanned_files=max(0, int(state.get("source_max_scanned_files", 0))),
+            max_candidate_files=max(0, int(state.get("source_max_candidate_files", 0))),
+            max_snippets=max(0, int(state.get("source_max_snippets", 0))),
+            max_file_bytes=base.max_file_bytes,
+            snippet_context_lines=base.snippet_context_lines,
+            max_context_chars=max(0, int(state.get("source_max_context_chars", 0))),
+        )
+
+    @staticmethod
+    def _source_diagnostics_for_evidence(result: Any) -> Dict[str, Any]:
+        diagnostics = dict(getattr(result, "diagnostics", {}) or {})
+        bounded_keys = {
+            "status",
+            "needed",
+            "base_needed",
+            "needed_by_terms",
+            "source_search_requested",
+            "downgrade_reason",
+            "term_strength",
+            "term_quality",
+            "query_terms",
+            "max_scanned_files",
+            "max_candidate_files",
+            "max_snippets",
+            "context_chars",
+            "salvage_attempted",
+            "salvage_strategy",
+            "salvage_status",
+        }
+        return {key: diagnostics[key] for key in bounded_keys if key in diagnostics}
+
+    def _wiki_evidence_from_state(
+        self, state: RAGState, final_docs: Optional[List[Document]] = None
+    ) -> Dict[str, Any]:
+        docs = list(final_docs or state.get("documents") or [])
+        context = self._build_context_from_docs(docs)
+        status = "not_run"
+        if state.get("wiki_retrieval_rounds", 0) > 0:
+            status = "ok" if docs else "empty"
+        return {
+            "documents": docs,
+            "context": context,
+            "references": self._extract_references_from_docs(docs),
+            "budget": state.get("doc_budget", "high"),
+            "rounds": state.get(
+                "wiki_retrieval_rounds", state.get("retrieval_count", 0)
+            ),
+            "status": status,
+        }
+
+    def _source_evidence_from_state(self, state: RAGState) -> Dict[str, Any]:
+        status = state.get("source_evidence_status", "not_run")
+        if status == "not_run" and state.get("source_search_context"):
+            status = (
+                "sufficient"
+                if state.get("source_search_status") == "ok"
+                else self._source_downgrade_status_from_search_status(
+                    state.get("source_search_status", "not_run")
+                )
+            )
+        return dict(
+            state.get("source_evidence")
+            or {
+                "snippets": [],
+                "context": state.get("source_search_context", ""),
+                "code_references": state.get("code_references", []),
+                "budget": state.get("source_budget", "none"),
+                "status": status,
+                "diagnostics": {},
+            }
+        )
+
+    @staticmethod
+    def _source_downgrade_status_from_search_status(status: str) -> str:
+        mapping = {
+            "skipped": "skipped",
+            "no_query_terms": "insufficient_no_terms",
+            "no_matches": "insufficient_no_matches",
+            "unavailable": "insufficient_clone_missing",
+            "disabled": "insufficient_disabled",
+            "error": "insufficient_error",
+        }
+        return mapping.get(str(status or ""), "not_run")
+
+    def _build_merged_evidence(
+        self,
+        state: RAGState,
+        *,
+        final_docs: Optional[List[Document]] = None,
+    ) -> Dict[str, Any]:
+        wiki_evidence = self._wiki_evidence_from_state(state, final_docs)
+        source_evidence = self._source_evidence_from_state(state)
+        intent_type = state.get("intent_type") or "doc"
+        if state.get("intent_gate_status") != "ok" and source_evidence.get("context"):
+            intent_type = "source"
+        if intent_type == "doc":
+            judge_basis = "wiki"
+        elif intent_type == "mixed":
+            judge_basis = "merged"
+        else:
+            judge_basis = (
+                "source" if source_evidence.get("status") == "sufficient" else "merged"
+            )
+        context = self._merge_context_sections(
+            intent_type=intent_type,
+            wiki_context=str(wiki_evidence.get("context") or ""),
+            source_context=str(source_evidence.get("context") or ""),
+            source_evidence_status=str(source_evidence.get("status") or "not_run"),
+        )
+        return {
+            "intent_type": intent_type,
+            "wiki": wiki_evidence,
+            "source": source_evidence,
+            "context": context,
+            "judge_basis": judge_basis,
+        }
 
     @classmethod
     def _extract_text_value(cls, value: Any) -> str:
@@ -1774,30 +3603,92 @@ class RAGAgent:
         return str(content)
 
     @staticmethod
-    def _has_citation_marker(answer: str, references: List[RAGSource]) -> bool:
-        if not answer or not references:
+    def _has_citation_marker(
+        answer: str,
+        references: List[RAGSource],
+        code_references: Optional[List[RAGCodeReference]] = None,
+    ) -> bool:
+        if not answer:
             return False
-        return any(re.search(rf"\[{re.escape(ref.id)}\]", answer) for ref in references)
+        ids = [ref.id for ref in references or []] + [
+            ref.id for ref in code_references or []
+        ]
+        if not ids:
+            return False
+        return any(re.search(rf"\[{re.escape(ref_id)}\]", answer) for ref_id in ids)
 
     @staticmethod
-    def _citation_suffix(references: List[RAGSource]) -> str:
-        if not references:
+    def _citation_suffix(
+        references: List[RAGSource],
+        code_references: Optional[List[RAGCodeReference]] = None,
+    ) -> str:
+        if not references and not code_references:
             return ""
         lines = ["", "", "引用来源："]
         for ref in references:
             display = ref.title or ref.path
             lines.append(f"- [{ref.id}] {display} ({ref.path})")
+        for ref in code_references or []:
+            symbol = f" {ref.symbol}" if ref.symbol else ""
+            lines.append(
+                f"- [{ref.id}] {ref.path}:{ref.start_line}-{ref.end_line}{symbol}"
+            )
         return "\n".join(lines)
 
     def _ensure_citation_markers(
-        self, answer: str, references: List[RAGSource]
+        self,
+        answer: str,
+        references: List[RAGSource],
+        code_references: Optional[List[RAGCodeReference]] = None,
     ) -> tuple[str, str]:
-        if self.mode != "cite" or not references:
+        if self.mode != "cite" or (not references and not code_references):
             return answer, ""
-        if self._has_citation_marker(answer, references):
+        if self._has_citation_marker(answer, references, code_references):
             return answer, ""
-        suffix = self._citation_suffix(references)
+        suffix = self._citation_suffix(references, code_references)
         return answer + suffix, suffix
+
+    def _evidence_merge_node(self, state: RAGState) -> RAGState:
+        original_question = state.get("original_question", state["question"])
+        accumulated_docs: List[AccumulatedDoc] = state.get("accumulated_docs") or []
+        if accumulated_docs:
+            final_docs = self._select_final_documents(
+                original_question, accumulated_docs, state.get("repo_dir", ""), state
+            )
+        else:
+            final_docs = list(state.get("documents") or [])
+        merged_evidence = self._build_merged_evidence(state, final_docs=final_docs)
+        wiki_evidence = merged_evidence.get("wiki") or {}
+        source_evidence = merged_evidence.get("source") or {}
+        logger.info(
+            "rag_evidence_merge mode=%s repo_dir=%s intent_type=%s judge_basis=%s "
+            "wiki_status=%s wiki_rounds=%s source_status=%s code_refs=%s",
+            self.mode,
+            state.get("repo_dir", ""),
+            merged_evidence.get("intent_type", ""),
+            merged_evidence.get("judge_basis", ""),
+            wiki_evidence.get("status", ""),
+            wiki_evidence.get("rounds", 0),
+            source_evidence.get("status", ""),
+            len(source_evidence.get("code_references") or []),
+        )
+        return {
+            "documents": final_docs,
+            "wiki_evidence": wiki_evidence,
+            "source_evidence": source_evidence,
+            "merged_evidence": merged_evidence,
+            "code_references": list(source_evidence.get("code_references") or []),
+            "messages": state["messages"]
+            + [
+                SystemMessage(
+                    content=(
+                        f"[EvidenceMerge]: basis={merged_evidence.get('judge_basis', '')} "
+                        f"wiki={wiki_evidence.get('status', '')} "
+                        f"source={source_evidence.get('status', '')}"
+                    )
+                )
+            ],
+        }
 
     def _generate_rag_node(self, state: RAGState) -> RAGState:
         """Generate answer using RAG context with RRF fusion and Cross-Encoder reranking.
@@ -1813,15 +3704,37 @@ class RAGAgent:
         history = self._get_history(state)
 
         # Select final documents using RRF + Cross-Encoder pipeline
-        final_docs = self._select_final_documents(
-            original_question, accumulated_docs, state.get("repo_dir", "")
-        )
+        final_docs = list(state.get("documents") or [])
+        if accumulated_docs:
+            final_docs = self._select_final_documents(
+                original_question, accumulated_docs, state.get("repo_dir", ""), state
+            )
 
         references = self._extract_references_from_docs(final_docs)
-        context = self._with_source_search_context(
-            self._build_context_from_docs(final_docs),
-            state.get("source_search_context", ""),
+        merged_evidence = state.get("merged_evidence") or self._build_merged_evidence(
+            state, final_docs=final_docs
         )
+        context = str(merged_evidence.get("context") or "")
+        source_evidence = merged_evidence.get("source") or {}
+        code_references = list(
+            source_evidence.get("code_references") or state.get("code_references") or []
+        )
+
+        if state.get("defer_generation", False):
+            return {
+                "answer": "",
+                "thinking": "",
+                "documents": final_docs,
+                "merged_evidence": merged_evidence,
+                "code_references": code_references,
+                "messages": state["messages"]
+                + [
+                    SystemMessage(
+                        content=f"[Generate]: Prepared RAG streaming answer using {len(final_docs)} "
+                        f"docs (from {len(accumulated_docs)} accumulated)"
+                    )
+                ],
+            }
 
         system_prompt = self._get_answer_system_prompt()
         user_prompt = self._create_rag_generation_prompt(
@@ -1831,12 +3744,14 @@ class RAGAgent:
         response = llm.invoke([system_prompt, user_prompt])
         answer = self._extract_answer_text(response)
         thinking = self._extract_thinking_text(response)
-        answer, _ = self._ensure_citation_markers(answer, references)
+        answer, _ = self._ensure_citation_markers(answer, references, code_references)
 
         return {
             "answer": answer,
             "thinking": thinking,
             "documents": final_docs,  # Update documents with final selection
+            "merged_evidence": merged_evidence,
+            "code_references": code_references,
             "messages": state["messages"]
             + [
                 AIMessage(content=answer),
@@ -1851,6 +3766,18 @@ class RAGAgent:
         """Generate answer directly without RAG."""
         question = state["question"]
         history = self._get_history(state)
+
+        if state.get("defer_generation", False):
+            return {
+                "answer": "",
+                "thinking": "",
+                "messages": state["messages"]
+                + [
+                    SystemMessage(
+                        content="[Generate]: Prepared direct streaming answer"
+                    )
+                ],
+            }
 
         system_prompt = self._get_answer_system_prompt()
         user_prompt = self._create_direct_generation_prompt(history, question)
@@ -2149,6 +4076,10 @@ class RAGAgent:
         vectorstores[repo_dir] = vectorstore
         self.repo_parent_stores[repo_dir] = parent_store
         self.repo_parent_orders[repo_dir] = parent_order
+        self.repo_parent_neighbor_indexes[repo_dir] = self._build_parent_neighbor_index(
+            parent_store
+        )
+        self.repo_parent_neighbor_store_ids[repo_dir] = id(parent_store)
         self.repo_wiki_meta[repo_dir] = {
             "wiki_path": wiki_path,
             "wiki_url": wiki_url,
@@ -2293,15 +4224,58 @@ class RAGAgent:
                 messages.append(HumanMessage(content=content))
         return messages
 
+    @staticmethod
+    def _git_output(repo_path: str, args: Sequence[str]) -> str:
+        if not repo_path or not os.path.isdir(repo_path):
+            return ""
+        try:
+            return subprocess.run(
+                ["git", "-C", repo_path, *args],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            ).stdout.strip()
+        except Exception:
+            return ""
+
+    @classmethod
+    def _source_repo_revision(cls, source_repo_path: Optional[str]) -> Tuple[str, str]:
+        if not source_repo_path:
+            return "", ""
+        branch = cls._git_output(
+            source_repo_path, ["rev-parse", "--abbrev-ref", "HEAD"]
+        )
+        if branch == "HEAD":
+            branch = ""
+        commit = cls._git_output(source_repo_path, ["rev-parse", "HEAD"])
+        return branch, commit
+
     def _build_initial_state(
         self,
         question: str,
         repo_name: str,
         repo_dir: str,
         source_repo_path: Optional[str] = None,
+        source_candidate_cache_key: Optional[SourceCandidateCacheKey] = None,
+        source_repo_branch: str = "",
+        source_repo_commit: str = "",
         history_messages: Optional[Sequence[RAGChatMessage]] = None,
     ) -> RAGState:
         """Build initial RAGState for a query."""
+        resolved_cache_key = (
+            self._coerce_source_candidate_cache_key(source_candidate_cache_key)
+            if source_candidate_cache_key is not None
+            else None
+        ) or self._source_candidate_cache_key(repo_dir, source_repo_path)
+        resolved_branch = str(source_repo_branch or "")
+        resolved_commit = str(source_repo_commit or "")
+        if source_repo_path and (not resolved_branch or not resolved_commit):
+            detected_branch, detected_commit = self._source_repo_revision(
+                source_repo_path
+            )
+            resolved_branch = resolved_branch or detected_branch
+            resolved_commit = resolved_commit or detected_commit
         return {
             "messages": self._history_to_messages(history_messages),
             "question": question,
@@ -2316,9 +4290,44 @@ class RAGAgent:
             "repo_name": repo_name,
             "repo_dir": repo_dir,
             "source_repo_path": source_repo_path,
+            "source_candidate_cache_key": resolved_cache_key,
+            "source_repo_branch": resolved_branch,
+            "source_repo_commit": resolved_commit,
             "source_search_needed": False,
             "source_search_context": "",
             "source_search_status": "not_run",
+            "query_analysis_status": "not_run",
+            "query_analysis_reason": "",
+            "query_analysis_source_search_terms": [],
+            "intent_type": "doc",
+            "doc_budget": "high",
+            "source_budget": "none",
+            "intent_gate_status": "not_run",
+            "intent_gate_reason": "",
+            "wiki_max_rounds": self.max_retrieval_attempts,
+            "wiki_retrieval_k": self.retrieval_k,
+            "wiki_rerank_top_n": self.rerank_top_n,
+            "wiki_judge_max_calls": self.max_retrieval_attempts,
+            "wiki_dense_candidate_cap": self.retrieval_k
+            * max(1, self.max_retrieval_attempts),
+            "wiki_bm25_candidate_cap": self.retrieval_k
+            * max(1, self.max_retrieval_attempts),
+            "wiki_retrieval_rounds": 0,
+            "wiki_judge_calls": 0,
+            "source_max_scanned_files": 0,
+            "source_max_candidate_files": 0,
+            "source_max_snippets": 0,
+            "source_max_context_chars": 0,
+            "source_rewrite_max_calls": 0,
+            "source_salvage_max_calls": 0,
+            "source_rewrite_count": 0,
+            "source_salvage_count": 0,
+            "source_evidence_status": "not_run",
+            "code_references": [],
+            "wiki_evidence": {},
+            "source_evidence": {},
+            "merged_evidence": {},
+            "defer_generation": False,
         }
 
     # =========================================================================
@@ -2365,6 +4374,9 @@ class RAGAgent:
         repo_name: str,
         repo_dir: str,
         source_repo_path: Optional[str] = None,
+        source_candidate_cache_key: Optional[SourceCandidateCacheKey] = None,
+        source_repo_branch: str = "",
+        source_repo_commit: str = "",
         history_messages: Optional[Sequence[RAGChatMessage]] = None,
         thread_id: Optional[str] = None,
     ) -> RAGAnswerData:
@@ -2383,6 +4395,9 @@ class RAGAgent:
             repo_name,
             repo_dir,
             source_repo_path=source_repo_path,
+            source_candidate_cache_key=source_candidate_cache_key,
+            source_repo_branch=source_repo_branch,
+            source_repo_commit=source_repo_commit,
             history_messages=history_messages,
         )
         thread_id = thread_id or f"{repo_dir}-api-{uuid.uuid4().hex}"
@@ -2400,11 +4415,13 @@ class RAGAgent:
         documents = final_state.get("documents") or []
         sources = self._extract_sources_from_docs(documents)
         references = self._extract_references_from_docs(documents)
+        code_references = final_state.get("code_references") or []
         return RAGAnswerData(
             answer=answer,
             thinking=thinking,
             sources=sources,
             references=references,
+            code_references=code_references,
         )
 
     def stream(
@@ -2413,6 +4430,9 @@ class RAGAgent:
         repo_name: str,
         repo_dir: str,
         source_repo_path: Optional[str] = None,
+        source_candidate_cache_key: Optional[SourceCandidateCacheKey] = None,
+        source_repo_branch: str = "",
+        source_repo_commit: str = "",
         history_messages: Optional[Sequence[RAGChatMessage]] = None,
         thread_id: Optional[str] = None,
     ):
@@ -2435,8 +4455,12 @@ class RAGAgent:
             repo_name,
             repo_dir,
             source_repo_path=source_repo_path,
+            source_candidate_cache_key=source_candidate_cache_key,
+            source_repo_branch=source_repo_branch,
+            source_repo_commit=source_repo_commit,
             history_messages=history_messages,
         )
+        state["defer_generation"] = True
         thread_id = thread_id or f"{repo_dir}-api-{uuid.uuid4().hex}"
 
         # Track state for streaming generation
@@ -2470,6 +4494,7 @@ class RAGAgent:
                 node=node,
                 sources=[],
                 references=[],
+                code_references=[],
             )
             last_state = s
 
@@ -2496,18 +4521,29 @@ class RAGAgent:
 
         if is_repo_related:
             # RAG-based generation with context
-            final_docs = self._select_final_documents(
-                original_question, accumulated_docs, state.get("repo_dir", "")
-            )
-            context = self._with_source_search_context(
-                self._build_context_from_docs(final_docs),
-                state.get("source_search_context", ""),
-            )
+            final_docs = list(state.get("documents") or [])
+            if not final_docs and accumulated_docs:
+                final_docs = self._select_final_documents(
+                    original_question,
+                    accumulated_docs,
+                    state.get("repo_dir", ""),
+                    state,
+                )
+            merged_evidence = state.get(
+                "merged_evidence"
+            ) or self._build_merged_evidence(state, final_docs=final_docs)
+            context = str(merged_evidence.get("context") or "")
             user_prompt = self._create_rag_generation_prompt(
                 history, context, original_question, cite_mode=self.mode == "cite"
             )
             sources = self._extract_sources_from_docs(final_docs)
             references = self._extract_references_from_docs(final_docs)
+            source_evidence = merged_evidence.get("source") or {}
+            code_references = list(
+                source_evidence.get("code_references")
+                or state.get("code_references")
+                or []
+            )
         else:
             # Direct generation without RAG context
             user_prompt = self._create_direct_generation_prompt(
@@ -2515,6 +4551,7 @@ class RAGAgent:
             )
             sources = []
             references = []
+            code_references = []
             final_docs = []
 
         # Stream the LLM response token by token
@@ -2534,10 +4571,11 @@ class RAGAgent:
                     node="Generate",
                     sources=sources,
                     references=references,
+                    code_references=code_references,
                 )
 
         final_answer, suffix = self._ensure_citation_markers(
-            accumulated_answer, references
+            accumulated_answer, references, code_references
         )
         if suffix:
             accumulated_answer = final_answer
@@ -2549,6 +4587,7 @@ class RAGAgent:
                 node="Generate",
                 sources=sources,
                 references=references,
+                code_references=code_references,
             )
 
         # Final yield with complete answer (no delta, indicates completion)
@@ -2561,6 +4600,7 @@ class RAGAgent:
                 node="Generate",
                 sources=sources,
                 references=references,
+                code_references=code_references,
             )
 
     @staticmethod
@@ -2595,6 +4635,14 @@ class RAGAgent:
             "is_repo_related": False,
             "repo_name": repo_input,
             "repo_dir": repo_dir,
+            "source_repo_path": None,
+            "source_search_needed": False,
+            "source_search_context": "",
+            "source_search_status": "not_run",
+            "query_analysis_status": "not_run",
+            "query_analysis_reason": "",
+            "query_analysis_source_search_terms": [],
+            "defer_generation": False,
         }
         file_name = f"{thread_id}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
         self._log_state(app_state, file_name)
@@ -2613,6 +4661,10 @@ class RAGAgent:
             app_state["is_sufficient"] = False
             app_state["retrieval_count"] = 0
             app_state["accumulated_docs"] = []  # Reset accumulated docs for new query
+            app_state["query_analysis_status"] = "not_run"
+            app_state["query_analysis_reason"] = ""
+            app_state["query_analysis_source_search_terms"] = []
+            app_state["defer_generation"] = False
             app_state = self._stream_and_print(
                 self.app.stream(
                     app_state,

@@ -43,10 +43,12 @@ class GlobalConfig:
     TOKEN: Dict[str, str]
     GIT_PLATFORM: str
     LLM_PLATFORM: str
+    LLM_SUPPORTS_STRUCTURED_OUTPUT: bool
     LLM_MODEL: str
     EMBEDDING_MODEL: str
     RERANK_MODEL: str
     GOOGLE_API_KEY: Optional[str] = None
+    GOOGLE_API_KEYS: list[str]
     DEEPSEEK_API_KEY: Optional[str] = None
     OPENAI_API_KEY: Optional[str] = None
     OPENAI_BASE_URL: Optional[str] = None
@@ -97,6 +99,13 @@ class GlobalConfig:
         except ValueError:
             return default
 
+    @staticmethod
+    def _env_csv(name: str) -> list[str]:
+        value = os.getenv(name)
+        if value is None:
+            return []
+        return [part.strip() for part in value.split(",") if part.strip()]
+
     def __init__(self):
         self.TOKEN = {
             "github": os.getenv("GITHUB_TOKEN"),
@@ -104,6 +113,10 @@ class GlobalConfig:
         }
         self.GIT_PLATFORM = os.getenv("GIT_PLATFORM", "github").lower()
         self.LLM_PLATFORM = os.getenv("LLM_PLATFORM", "ollama").lower()
+        self.LLM_SUPPORTS_STRUCTURED_OUTPUT = self._env_bool(
+            "LLM_SUPPORTS_STRUCTURED_OUTPUT",
+            self.LLM_PLATFORM in {"ollama", "google", "openai"},
+        )
         self.EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "gemini-embedding-2")
         self.GEMINI_EMBEDDING_2_BATCH_SIZE = self._env_int(
             "GEMINI_EMBEDDING_2_BATCH_SIZE", 16
@@ -124,6 +137,7 @@ class GlobalConfig:
             "RERANK_MODEL", "cross-encoder/ms-marco-MiniLM-L-6-v2"
         )
         self.GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY", "")
+        self.GOOGLE_API_KEYS = self._env_csv("GOOGLE_API_KEYS")
         self.DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
         self.OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
         self.OPENAI_BASE_URL = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
@@ -181,7 +195,9 @@ class GlobalConfig:
     def display(self) -> None:
         print("Current Configuration:")
         print(f"GIT_PLATFORM: {self.GIT_PLATFORM}")
+        print(f"LLM_PLATFORM: {self.LLM_PLATFORM}")
         print(f"LLM_MODEL: {self.LLM_MODEL}")
+        print(f"LLM_SUPPORTS_STRUCTURED_OUTPUT: {self.LLM_SUPPORTS_STRUCTURED_OUTPUT}")
         print(f"EMBEDDING_MODEL: {self.EMBEDDING_MODEL}")
         print(f"RERANK_MODEL: {self.RERANK_MODEL}")
         print(f"GITHUB_TOKEN: {'Set' if self.TOKEN['github'] else 'Not Set'}")
