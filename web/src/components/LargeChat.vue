@@ -862,10 +862,10 @@ const startStreamForConversation = (
   )
 }
 
-const receiveMessage = (text: string) => {
+const receiveMessage = (text: string): boolean => {
   const question = text.trim()
-  if (!question || isStreaming.value) return
-  if (!props.owner || !props.repo) return
+  if (!question || isStreaming.value) return false
+  if (!props.owner || !props.repo) return false
 
   const conversationBeforeSend = cloneConversation(activeConversation.value)
   const assistantMessageId = createChatId('msg')
@@ -877,6 +877,7 @@ const receiveMessage = (text: string) => {
   )
   persistNow(storageKey.value)
   startStreamForConversation(question, conversationBeforeSend, assistantMessageId)
+  return true
 }
 
 const abortStream = () => {

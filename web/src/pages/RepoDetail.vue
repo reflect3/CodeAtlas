@@ -884,16 +884,18 @@ const emit = defineEmits<{
 const handleSend = async () => {
   if (!query.value) return
   const text = query.value
-  emit('send', text)
-  query.value = ''
 
   // open chat panel and forward the message to LargeChat
   chatVisible.value = true
   await nextTick()
   try {
-    const inst = largeChatRef.value as unknown as { receiveMessage?: (text: string) => void }
+    const inst = largeChatRef.value as unknown as { receiveMessage?: (text: string) => boolean }
     if (inst && typeof inst.receiveMessage === 'function') {
-      inst.receiveMessage(text)
+      const accepted = inst.receiveMessage(text)
+      if (accepted) {
+        emit('send', text)
+        query.value = ''
+      }
     }
   } catch (err) {
     console.warn('Failed to forward message to LargeChat', err)

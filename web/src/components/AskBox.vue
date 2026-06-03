@@ -9,7 +9,7 @@
         class="ask-input"
         type="text"
         :placeholder="placeholder"
-        @keyup.enter="handleSend"
+        @keyup.enter="handlePrimaryAction"
         @input="handleInput"
       />
       <div class="mode-selector">
@@ -36,7 +36,7 @@
       </div>
       <button
         class="send-btn"
-        @click="props.isLoading ? handleAbort() : handleSend()"
+        @click="handlePrimaryAction"
         :title="props.isLoading ? 'Abort request' : 'Send question'"
       >
         <i :class="props.isLoading ? 'fas fa-stop-circle' : 'fas fa-arrow-right'"></i>
@@ -98,9 +98,16 @@ const currentModeLabel = computed(
 
 const handleSend = () => {
   if (!props.modelValue) return
-  // emit send first, then clear input
   emit('send')
-  emit('update:modelValue', '')
+}
+
+const handlePrimaryAction = () => {
+  if (props.isLoading) {
+    handleAbort()
+    return
+  }
+
+  handleSend()
 }
 
 const handleInput = (event: Event) => {
