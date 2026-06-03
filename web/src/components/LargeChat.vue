@@ -999,7 +999,6 @@ defineExpose({ receiveMessage, abortStream })
   display: flex;
   align-items: stretch;
   z-index: 1100;
-  padding-bottom: 96px;
   min-width: 0;
 }
 
@@ -1194,6 +1193,7 @@ defineExpose({ receiveMessage, abortStream })
   flex: 1 1 auto;
   min-width: 0;
   min-height: 0;
+  padding-bottom: 96px;
 }
 
 .conversation-toolbar {
