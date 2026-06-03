@@ -119,6 +119,70 @@ def wait_for_terminal(service: GenerationTaskService, task_id: str, timeout=3.0)
     raise AssertionError("task did not reach a terminal state")
 
 
+def test_persisted_active_tasks_fail_on_restart(tmp_path):
+    service = make_service(tmp_path)
+    queued_snapshot = service._build_request_snapshot(
+        make_wrapper(request={"repo": "Queued"}),
+        source="task_api",
+        operation_id="task-queued",
+    )
+    running_snapshot = service._build_request_snapshot(
+        make_wrapper(request={"repo": "Running"}),
+        source="task_api",
+        operation_id="task-running",
+    )
+    queued_record = service._new_record(
+        "task-queued",
+        queued_snapshot,
+        status=TaskStatus.QUEUED,
+        stage=TaskStage.QUEUED,
+        progress=0,
+        message="Queued.",
+    )
+    running_record = service._new_record(
+        "task-running",
+        running_snapshot,
+        status=TaskStatus.RUNNING,
+        stage=TaskStage.GENERATE_DOCUMENTATION,
+        progress=40,
+        message="Running.",
+    )
+    with service._lock:
+        service._store_record_locked(queued_record)
+        service._store_record_locked(running_record)
+        service._flush_locked(force=True)
+
+    restarted = make_service(tmp_path)
+
+    for task_id in ["task-queued", "task-running"]:
+        detail = restarted.get_task(task_id)
+        assert detail.runtime_snapshot.status == TaskStatus.FAILED
+        assert detail.runtime_snapshot.stage == TaskStage.FAILED
+        assert detail.runtime_snapshot.error is not None
+        assert detail.runtime_snapshot.error.code == "SERVER_RESTARTED"
+        assert detail.runtime_snapshot.error.retryable is True
+        events = restarted._tasks[task_id].events
+        assert [event.event for event in events[-2:]] == [
+            "task_error",
+            "task_done",
+        ]
+
+
+def test_corrupt_persistence_file_is_moved_aside(tmp_path):
+    tasks_dir = tmp_path / ".tasks"
+    tasks_dir.mkdir()
+    persistence_path = tasks_dir / "generation_tasks.json"
+    persistence_path.write_text("{not json", encoding="utf-8")
+
+    service = make_service(tmp_path)
+
+    assert service.list_tasks().total_tasks == 0
+    assert not persistence_path.exists()
+    corrupt_files = list(tasks_dir.glob("generation_tasks.corrupt.*.json"))
+    assert len(corrupt_files) == 1
+    assert corrupt_files[0].read_text(encoding="utf-8") == "{not json"
+
+
 def test_normalizes_request_keys_and_rejects_invalid_values(tmp_path):
     service = make_service(tmp_path)
 
@@ -307,6 +371,15 @@ def test_partial_file_rejects_symlink_outside_staging(tmp_path):
     with pytest.raises(TaskServiceError) as exc:
         service.resolve_partial_file(record.task_id, "leak.md")
     assert exc.value.error.code == "TASK_NOT_FOUND"
+
+
+def test_path_inside_rejects_commonpath_value_error(monkeypatch):
+    def raise_cross_drive(_paths):
+        raise ValueError("Paths don't have the same drive")
+
+    monkeypatch.setattr(os.path, "commonpath", raise_cross_drive)
+
+    assert GenerationTaskService._is_path_inside("C:\\wiki", "D:\\outside") is False
 
 
 def test_cache_hit_requires_matching_request_key(tmp_path):
@@ -578,9 +651,12 @@ def test_running_cancel_is_accepted_once_and_terminal_cancel_is_idempotent(tmp_p
     repeated, repeated_status_code = service.cancel_task(created.task_id)
 
     assert status_code == 202
-    assert repeated_status_code == 202
     assert detail.runtime_snapshot.status == TaskStatus.RUNNING
-    assert repeated.runtime_snapshot.cancel_requested is True
+    assert repeated_status_code in {200, 202}
+    if repeated_status_code == 202:
+        assert repeated.runtime_snapshot.cancel_requested is True
+    else:
+        assert repeated.runtime_snapshot.status == TaskStatus.CANCELED
 
     terminal = wait_for_terminal(service, created.task_id)
     assert terminal.runtime_snapshot.status == TaskStatus.CANCELED

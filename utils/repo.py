@@ -1,9 +1,36 @@
 from github import Github, Auth
+import logging
 import requests
 import os
+import re
 import shutil
 from typing import Dict, List, Optional, Any
 from config import CONFIG
+
+
+logger = logging.getLogger(__name__)
+_SAFE_REPO_PART = re.compile(r"^[A-Za-z0-9_.-]+$")
+_SUPPORTED_PLATFORMS = {"github", "gitee"}
+
+
+def _validate_repo_part(value: str, field_name: str) -> None:
+    if not isinstance(value, str):
+        raise ValueError(f"Invalid repository {field_name}.")
+    if not value or value in {".", ".."} or ".." in value:
+        raise ValueError(f"Invalid repository {field_name}.")
+    if "/" in value or "\\" in value:
+        raise ValueError(f"Invalid repository {field_name}.")
+    if not _SAFE_REPO_PART.fullmatch(value):
+        raise ValueError(f"Invalid repository {field_name}.")
+
+
+def _normalize_repo_ref(platform: str, owner: str, repo: str) -> tuple[str, str, str]:
+    normalized_platform = str(platform).lower()
+    if normalized_platform not in _SUPPORTED_PLATFORMS:
+        raise ValueError("Unsupported platform. Use 'github' or 'gitee'.")
+    _validate_repo_part(owner, "owner")
+    _validate_repo_part(repo, "repo")
+    return normalized_platform, owner, repo
 
 
 def _get_int_setting(name: str, default: int) -> int:
@@ -21,21 +48,21 @@ def _get_int_setting(name: str, default: int) -> int:
 
 
 def _repo_url(platform: str, owner: str, repo: str) -> str:
-    platform = platform.lower()
+    platform, owner, repo = _normalize_repo_ref(platform, owner, repo)
     if platform == "github":
         return f"https://github.com/{owner}/{repo}.git"
     if platform == "gitee":
         return f"https://gitee.com/{owner}/{repo}.git"
-    raise ValueError("Unsupported platform. Use 'github' or 'gitee'.")
+    raise AssertionError("validated platform is unsupported")
 
 
 def _repo_api_url(platform: str, owner: str, repo: str) -> str:
-    platform = platform.lower()
+    platform, owner, repo = _normalize_repo_ref(platform, owner, repo)
     if platform == "github":
         return f"https://api.github.com/repos/{owner}/{repo}"
     if platform == "gitee":
         return f"https://gitee.com/api/v5/repos/{owner}/{repo}"
-    raise ValueError("Unsupported platform. Use 'github' or 'gitee'.")
+    raise AssertionError("validated platform is unsupported")
 
 
 def _get_remote_repo_size_kb(
@@ -70,15 +97,27 @@ def _enforce_repo_size_limit(
     if max_size_mb <= 0:
         return
 
+    platform, owner, repo = _normalize_repo_ref(platform, owner, repo)
     try:
         size_kb = _get_remote_repo_size_kb(platform, owner, repo, timeout_seconds)
     except Exception as exc:
-        raise RuntimeError(
-            f"Failed to check repository size before clone: {exc}"
-        ) from exc
+        logger.warning(
+            "Repository size preflight failed for %s:%s/%s; proceeding with clone. error=%s",
+            platform,
+            owner,
+            repo,
+            exc,
+        )
+        return
 
     if size_kb is None:
-        raise RuntimeError("Repository size is unavailable; refusing to clone.")
+        logger.warning(
+            "Repository size is unavailable for %s:%s/%s; proceeding with clone.",
+            platform,
+            owner,
+            repo,
+        )
+        return
 
     max_size_kb = max_size_mb * 1024
     if size_kb > max_size_kb:
@@ -123,7 +162,7 @@ def clone_repo(
     Returns:
         bool: True if the repository was cloned, False if it already exists.
     """
-    platform = platform.lower()
+    platform, owner, repo = _normalize_repo_ref(platform, owner, repo)
     url = _repo_url(platform, owner, repo)
 
     # Check if the repo has already been cloned
@@ -203,9 +242,7 @@ def pull_repo(
     """
     import os
 
-    platform = platform.lower()
-    if platform not in ["github", "gitee"]:
-        raise ValueError("Unsupported platform. Use 'github' or 'gitee'.")
+    platform, owner, repo = _normalize_repo_ref(platform, owner, repo)
 
     # Check if the repo has already been cloned
     if not os.path.exists(dest):
