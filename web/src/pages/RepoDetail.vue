@@ -28,8 +28,18 @@
           <TocSidebar
             :sections="tocSections"
             :selected-url="selectedUrl"
-            @item-click="(item) => { handleItemClick(item); closeToc() }"
-            @heading-click="(item, id) => { handleHeadingClick(item, id); closeToc() }"
+            @item-click="
+              (item) => {
+                handleItemClick(item)
+                closeToc()
+              }
+            "
+            @heading-click="
+              (item, id) => {
+                handleHeadingClick(item, id)
+                closeToc()
+              }
+            "
             @toggle="toggleItemExpand"
           />
         </div>
@@ -58,7 +68,6 @@
               :platform="repoPlatform"
               :mode="chatMode"
               :doc-mode="generationMode"
-              @new-repo="handleNewRepo"
               @streaming="(v) => (isChatStreaming = v)"
               @open-reference="handleOpenReference"
             />
@@ -86,7 +95,6 @@
           :is-loading="isChatStreaming"
           v-model:mode="chatMode"
           @send="handleSend"
-          @new-repo="handleNewRepo"
           @abort="handleAbort"
         />
       </div>
@@ -128,13 +136,11 @@ import AskBox from '../components/AskBox.vue'
 import LargeChat from '../components/LargeChat.vue'
 import {
   createGenerationTask,
-  generateDocStream,
   getGenerationTask,
   getPartialWiki,
   getWikiFiles,
   resolveBackendStaticUrl,
   streamGenerationTaskEvents,
-  type BaseResponse,
   type GenerationTaskEvent,
   type RagMode,
   type RagSource,
@@ -143,32 +149,21 @@ import {
 import {
   buildRepoDetailLocation,
   findRepoRouteSectionIndex,
+  findRepoRouteSectionIndexByIdentity,
   hasRepoRouteQueryIdentity,
   resolveRepoRoute,
 } from '../utils/repoRoute'
-import MarkdownIt from 'markdown-it'
-import anchor from 'markdown-it-anchor'
-import mermaid from 'mermaid'
-import hljs from 'highlight.js'
-import highlightLight from 'highlight.js/styles/github.css?inline'
-import highlightDark from 'highlight.js/styles/atom-one-dark.css?inline'
-
-interface HeadingItem {
-  level: number
-  title: string
-  id: string
-}
-
-interface FileItem {
-  name: string
-  url?: string
-  headings?: HeadingItem[]
-  expanded?: boolean
-  depth: number
-  isDir: boolean
-  children?: FileItem[]
-  fullPath: string
-}
+import { escapeHtml, renderMarkdown, withPartialNotice } from '../utils/markdown'
+import {
+  buildTocItems,
+  collectHeadingsMap,
+  findFirstMarkdownFile,
+  matchTocItemByReference,
+  restoreHeadingsToItems,
+  type FileItem,
+} from '../utils/tocTree'
+import { useMermaidZoom } from '../composables/useMermaidZoom'
+import { useHighlightTheme } from '../composables/useHighlightTheme'
 
 interface TocSection {
   id: string
@@ -177,16 +172,6 @@ interface TocSection {
   repo: string
   platform: string
   items?: FileItem[]
-}
-
-interface StreamData {
-  stage?: string
-  message?: string
-  progress?: number
-  wiki_url?: string
-  error?: string
-  task_id?: string
-  [key: string]: unknown
 }
 
 const route = useRoute()
@@ -224,7 +209,6 @@ const hasLoadedAnyFile = ref(false)
 const progressExpanded = ref(false)
 const activeGenerationTaskId = ref<string | null>(null)
 const activeGenerationTask = ref<TaskDetail | null>(null)
-const useLegacyGenerationStream = import.meta.env.VITE_GENERATION_USE_LEGACY_STREAM === 'true'
 
 type GenerationTaskStatus = TaskDetail['runtime_snapshot']['status']
 
@@ -240,24 +224,7 @@ const stopGenerationPolling = () => {
 
 const progressIsMini = computed(() => hasLoadedAnyFile.value && !progressExpanded.value)
 
-const updateHighlightStyle = () => {
-  const styleId = 'highlight-theme-style'
-  let styleEl = document.getElementById(styleId)
-  if (!styleEl) {
-    styleEl = document.createElement('style')
-    styleEl.id = styleId
-    document.head.appendChild(styleEl)
-  }
-  const isDark = themeContext?.isDarkMode.value ?? false
-  styleEl.textContent = isDark ? highlightDark : highlightLight
-}
-
-watch(
-  () => themeContext?.isDarkMode.value,
-  () => {
-    updateHighlightStyle()
-  }
-)
+const { updateHighlightStyle } = useHighlightTheme(themeContext?.isDarkMode)
 
 const repoPlatform = computed(() => {
   const platform = route.query.platform
@@ -294,336 +261,22 @@ const externalRepoUrl = computed(() => {
   return `https://github.com/${owner.value}/${repoName.value}`
 })
 
-const buildTocItems = (
-  files: unknown[],
-  options: { resolvedUrlWithHeadings?: { url: string; headings?: HeadingItem[] } } = {}
-): FileItem[] => {
-  const rootChildren: FileItem[] = []
-
-  const ensureDir = (
-    children: FileItem[],
-    name: string,
-    depth: number,
-    parentPath: string
-  ): FileItem => {
-    let node = children.find((it) => it.isDir && it.name === name)
-    if (!node) {
-      node = {
-        name,
-        isDir: true,
-        depth,
-        expanded: true,
-        children: [],
-        fullPath: parentPath ? `${parentPath}/${name}` : name,
-      }
-      children.push(node)
-    }
-    return node
-  }
-
-  for (const f of files as Record<string, unknown>[]) {
-    const rec = f || {}
-    const rawPath = String(rec.path ?? rec.name ?? rec.url ?? '').trim()
-    const rawUrl = String(rec.url ?? '').trim()
-    if (!rawPath && !rawUrl) continue
-
-    const isMd = /\.md$/i.test(rawPath || rawUrl)
-    if (!isMd) continue
-
-    const segments = (rawPath || rawUrl).split(/[/\\]/).filter(Boolean)
-    if (!segments.length) continue
-
-    let children = rootChildren
-    let depth = 0
-    let parentPath = ''
-
-    for (let i = 0; i < segments.length - 1; i++) {
-      const seg = segments[i]
-      if (!seg) continue
-      const dir = ensureDir(children, seg, depth, parentPath || '')
-      children = dir.children || (dir.children = [])
-      parentPath = dir.fullPath ?? seg
-      depth += 1
-    }
-
-    const baseName = segments[segments.length - 1] || rawPath || rawUrl
-    let displayName = baseName.replace(/\.md$/i, '')
-    displayName = displayName.replace(/_doc$/i, '')
-    const url = resolveBackendStaticUrl(rawUrl || rawPath)
-
-    const item: FileItem = {
-      name: displayName,
-      url,
-      depth,
-      isDir: false,
-      expanded: false,
-      fullPath: rawPath || rawUrl,
-    }
-
-    children.push(item)
-  }
-
-  if (options.resolvedUrlWithHeadings) {
-    const { url, headings } = options.resolvedUrlWithHeadings
-    const attach = (nodes: FileItem[]) => {
-      for (const node of nodes) {
-        if (!node.isDir && node.url === url && headings?.length) {
-          node.headings = headings.map((h) => ({
-            level: h.level,
-            title: h.title,
-            id: h.id,
-          }))
-          return true
-        }
-        if (node.children && node.children.length && attach(node.children)) return true
-      }
-      return false
-    }
-    attach(rootChildren)
-  }
-
-  return rootChildren
-}
-
-const escapeHtml = (value: string) =>
-  String(value)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;')
-
-const extractTitleFromMarkdown = (content: string) => {
-  const lines = content.split('\n')
-  for (const line of lines) {
-    const trimmed = line.trim()
-    if (trimmed.startsWith('# ')) {
-      return trimmed.slice(2).trim()
-    }
-  }
-  return ''
-}
-
-// Markdown renderer + TOC extractor (markdown-it + markdown-it-anchor)
-const md = new MarkdownIt({
-  html: false,
-  linkify: true,
-  typographer: true,
-  highlight: (str, lang) => {
-    if (lang && hljs.getLanguage(lang)) {
-      try {
-        return `<pre class="hljs"><code>${hljs.highlight(str, { language: lang, ignoreIllegals: true }).value}</code></pre>`
-      } catch (__) {
-        return `<pre class="hljs"><code>${escapeHtml(str)}</code></pre>`
-      }
-    }
-    return `<pre class="hljs"><code>${escapeHtml(str)}</code></pre>`
-  },
-}).use(anchor, {
-  permalink: false,
-  // keep default slugify behavior
-})
-
-type FenceRule = Exclude<typeof md.renderer.rules.fence, undefined>
-type FenceParams = Parameters<FenceRule>
-
-const builtInFence = md.renderer.rules.fence?.bind(md.renderer.rules)
-const defaultFence: FenceRule = builtInFence
-  ? (builtInFence as FenceRule)
-  : (((
-      tokens: FenceParams[0],
-      idx: FenceParams[1],
-      options: FenceParams[2],
-      env: FenceParams[3],
-      self: FenceParams[4]
-    ) => self.renderToken(tokens, idx, options)) as FenceRule)
-
-md.renderer.rules.fence = (
-  tokens: FenceParams[0],
-  idx: FenceParams[1],
-  options: FenceParams[2],
-  env: FenceParams[3],
-  self: FenceParams[4]
-) => {
-  const token = tokens[idx]
-  if (!token) {
-    return defaultFence(tokens, idx, options, env, self)
-  }
-  const info = (token.info || '').trim()
-  if (info === 'mermaid') {
-    const content = token.content || ''
-    const zoomIconSvg =
-      '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">' +
-      '<path fill="currentColor" d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79L19 20.5 20.5 19 15.5 14zm-6 0C8.01 14 6 11.99 6 9.5S8.01 5 10.5 5 15 7.01 15 9.5 12.99 14 10.5 14zm1-7h-2v2H8v2h1.5v1.5h2V11H13V9.5h-1.5V7z"/></svg>'
-    return `<div class="mermaid-container"><div class="mermaid">${escapeHtml(
-      content
-    )}</div><button class="mermaid-zoom-btn" title="Zoom" aria-label="Zoom diagram">${zoomIconSvg}</button></div>`
-  }
-  return defaultFence(tokens, idx, options, env, self)
-}
-
-const renderMarkdown = (markdown: string) => {
-  const env: Record<string, unknown> = {}
-  const html = md.render(markdown, env)
-
-  // parse tokens to extract headings and their ids
-  const tokens = md.parse(markdown, env)
-  const headings: { level: number; title: string; id: string }[] = []
-  for (let i = 0; i < tokens.length; i++) {
-    const t = tokens[i]
-    if (!t) continue
-    if (t.type === 'heading_open') {
-      const level = Number(t.tag.replace('h', '')) || 1
-      // try to find id in attrs
-      let id = ''
-      if (Array.isArray(t.attrs)) {
-        const attrs = t.attrs as [string, string][]
-        const idAttr = attrs.find((a) => a[0] === 'id')
-        if (idAttr) id = String(idAttr[1])
-      }
-      // next token should be inline with content
-      const inline = tokens[i + 1]
-      const title = inline && inline.type === 'inline' ? String(inline.content || '') : ''
-      if (id && title) headings.push({ level, title, id })
-    }
-  }
-
-  return { html, headings }
-}
-
-const withPartialNotice = (html: string, url?: string) => {
-  if (!url || !url.includes('/partial-wiki/files/')) return html
-  return `<blockquote>未发布部分产物</blockquote>${html}`
-}
-
-const getMermaidThemeVariables = () => {
-  // Return empty object to use default colorful theme
-  return {}
-}
-
-const ensureMermaid = () => {
-  if (typeof window === 'undefined') return false
-  mermaid.initialize({
-    startOnLoad: false,
-    securityLevel: 'strict',
-    theme: 'default',
-    // themeVariables: getMermaidThemeVariables(),
-  })
-  return true
-}
-
-const zoomModalVisible = ref(false)
-const zoomSvgHtml = ref('')
-const zoomScale = ref(1)
-const zoomTranslate = ref({ x: 0, y: 0 })
-const isDragging = ref(false)
-const dragStart = ref({ x: 0, y: 0 })
-const lastTranslate = ref({ x: 0, y: 0 })
-
-const openZoomModal = (html: string) => {
-  zoomSvgHtml.value = html
-  zoomModalVisible.value = true
-  zoomScale.value = 1.5
-  zoomTranslate.value = { x: 0, y: 0 }
-  lastTranslate.value = { x: 0, y: 0 }
-  document.body.style.overflow = 'hidden'
-}
-
-const closeZoomModal = () => {
-  zoomModalVisible.value = false
-  document.body.style.overflow = ''
-}
-
-const handleZoom = (e: WheelEvent) => {
-  const delta = e.deltaY > 0 ? 0.9 : 1.1
-  zoomScale.value = Math.max(0.1, Math.min(5, zoomScale.value * delta))
-}
-
-const startDrag = (e: MouseEvent) => {
-  isDragging.value = true
-  dragStart.value = { x: e.clientX, y: e.clientY }
-  lastTranslate.value = { ...zoomTranslate.value }
-}
-
-const onDrag = (e: MouseEvent) => {
-  if (!isDragging.value) return
-  const dx = e.clientX - dragStart.value.x
-  const dy = e.clientY - dragStart.value.y
-  zoomTranslate.value = {
-    x: lastTranslate.value.x + dx,
-    y: lastTranslate.value.y + dy,
-  }
-}
-
-const stopDrag = () => {
-  isDragging.value = false
-}
-
-const zoomStyle = computed(() => ({
-  transform: `translate(${zoomTranslate.value.x}px, ${zoomTranslate.value.y}px) scale(${zoomScale.value})`,
-  transformOrigin: 'center center',
-  cursor: isDragging.value ? 'grabbing' : 'grab',
-}))
+const {
+  zoomModalVisible,
+  zoomSvgHtml,
+  zoomStyle,
+  closeZoomModal,
+  handleZoom,
+  startDrag,
+  onDrag,
+  stopDrag,
+  renderMermaidDiagrams,
+} = useMermaidZoom(() => docContentRef.value?.getElement() ?? null)
 
 // Chat overlay visibility
 const chatVisible = ref(false)
 const toggleChat = async () => {
   chatVisible.value = !chatVisible.value
-}
-
-const attachZoomListeners = () => {
-  if (!docContentRef.value) return
-  const container = docContentRef.value.getElement()
-  if (!container) return
-  const btns = container.querySelectorAll('.mermaid-zoom-btn')
-  btns.forEach((btn) => {
-    const newBtn = btn.cloneNode(true)
-    if (btn.parentNode) {
-      btn.parentNode.replaceChild(newBtn, btn)
-      newBtn.addEventListener('click', (e) => {
-        const target = e.currentTarget as HTMLElement
-        const container = target.closest('.mermaid-container')
-        const mermaidDiv = container?.querySelector('.mermaid')
-        if (mermaidDiv) {
-          openZoomModal(mermaidDiv.innerHTML)
-        }
-      })
-    }
-  })
-}
-
-const renderMermaidDiagrams = async () => {
-  if (!docContentRef.value) return
-  await nextTick()
-  const container = docContentRef.value.getElement()
-  if (!container) return
-  const nodes = container.querySelectorAll<HTMLElement>('.mermaid')
-  if (!nodes.length || !ensureMermaid()) return
-  try {
-    await mermaid.run({ nodes })
-    attachZoomListeners()
-  } catch (error) {
-    console.warn('Failed to render mermaid diagrams', error)
-  }
-}
-
-const attachHeadingsToResolvedUrl = (
-  section: TocSection,
-  fileUrl: string,
-  headings: { level: number; title: string; id: string }[] | undefined
-) => {
-  if (!section || !section.items || !fileUrl || !headings || !headings.length) return
-  const resolved = resolveBackendStaticUrl(String(fileUrl))
-  for (const it of section.items) {
-    if (it.url === resolved) {
-      ;(it as FileItem).headings = headings.map((h) => ({
-        level: h.level,
-        title: h.title,
-        id: h.id,
-      }))
-      break
-    }
-  }
 }
 
 const scrollToHeading = async (id: string) => {
@@ -632,8 +285,8 @@ const scrollToHeading = async (id: string) => {
   }
 }
 
-const findSectionIndexById = (id: string, platform = repoPlatform.value) =>
-  tocSections.value.findIndex((section) => section.id === id && section.platform === platform)
+const findSectionIndexByIdentity = (section: TocSection) =>
+  findRepoRouteSectionIndexByIdentity(tocSections.value, section)
 
 const createSectionFromRoute = (resolved: { repoId: string; owner: string; repo: string }) => {
   const { repoId: id, owner, repo } = resolved
@@ -645,303 +298,6 @@ const createSectionFromRoute = (resolved: { repoId: string; owner: string; repo:
     repo,
     platform: repoPlatform.value,
     items: [],
-  }
-}
-
-async function loadDocumentationLegacy(section: TocSection, needUpdate = false) {
-  if (!section) return
-
-  // Clear old polling
-  stopGenerationPolling()
-  hasLoadedAnyFile.value = false
-  progressExpanded.value = false
-
-  if (streamController.value) {
-    streamController.value.abort()
-    streamController.value = null
-  }
-
-  const controller = new AbortController()
-  streamController.value = controller
-  activeGenerationTaskId.value = null
-  isStreaming.value = true
-  currentProgress.value = 5
-  progressLogs.value = ['Connecting to documentation stream...']
-  docContent.value = ''
-
-  // Start polling for newly generated files
-  pollInterval.value = setInterval(async () => {
-    await pollGeneratedFiles(section)
-  }, 30000)
-
-  let loadedFromStream = false
-
-  try {
-    const lastEvent = await generateDocStream(
-      {
-        mode: generationMode.value,
-        request: {
-          owner: section.owner,
-          repo: section.repo,
-          platform: section.platform,
-          need_update: needUpdate,
-        },
-      },
-      async (event: BaseResponse<unknown>) => {
-        if (!event) return
-
-        if (event.code !== 200) {
-          const message = event.message || 'Unexpected response from stream.'
-          progressLogs.value.push(message)
-          const errorDetail = (event.data as StreamData | undefined)?.error
-          if (errorDetail) {
-            progressLogs.value.push(errorDetail)
-          }
-          return
-        }
-
-        const data = event.data as StreamData
-
-        if (typeof data?.task_id === 'string' && data.task_id) {
-          activeGenerationTaskId.value = data.task_id
-          await pollGeneratedFiles(section)
-        }
-
-        if (data?.stage) {
-          const message = data.message || event.message || `Processing ${data.stage}`
-          progressLogs.value.push(message)
-          if (typeof data.progress === 'number') {
-            currentProgress.value = data.progress
-          }
-          await nextTick()
-        }
-
-        // Check for generation complete flag
-        if ((data as Record<string, unknown>)?.generation_complete === true) {
-          currentProgress.value = 100
-          progressLogs.value.push('✅ Documentation generation complete')
-          activeGenerationTaskId.value = null
-          stopGenerationPolling()
-          await pollWikiFiles(section)
-        }
-
-        if (data?.wiki_url) {
-          currentProgress.value = 100
-          progressLogs.value.push('Documentation ready.')
-          // Render generated file list (do not fetch from /wikis)
-          const files = (data.files as unknown[]) || []
-          if (files.length === 1) {
-            // Directly load the single file
-            const file = files[0] as Record<string, unknown>
-            const url = typeof file.url === 'string' ? file.url : undefined
-            let fileHeadings: HeadingItem[] | undefined = undefined
-            let resolvedUrl = ''
-            if (url) {
-              try {
-                const resolved = resolveBackendStaticUrl(url)
-                resolvedUrl = resolved
-                progressLogs.value.push(`Loading file from ${resolved}`)
-                const response = await fetch(resolved)
-                if (response.ok) {
-                  const content = await response.text()
-                  // If looks like markdown, render HTML + extract headings
-                  const isMd = typeof url === 'string' && /\.md$/i.test(url)
-                  if (isMd || content.trim().startsWith('#') || content.includes('\n# ')) {
-                    const { html, headings } = renderMarkdown(content)
-                    docContent.value = withPartialNotice(html, url)
-                    fileHeadings = headings.map((h) => ({
-                      level: h.level,
-                      title: h.title,
-                      id: h.id,
-                    }))
-                    const title = extractTitleFromMarkdown(content)
-                    section.title = title || section.repo
-                  } else {
-                    docContent.value = withPartialNotice(`<pre>${escapeHtml(content)}</pre>`, url)
-                    const title = extractTitleFromMarkdown(content)
-                    if (title) {
-                      section.title = title
-                    } else {
-                      section.title = section.repo
-                    }
-                  }
-                } else {
-                  docContent.value = `<p>Failed to load document: ${response.status}</p>`
-                }
-              } catch (error) {
-                docContent.value = `<p>Error loading document: ${String(error)}</p>`
-              }
-            }
-            // Populate TOC with the single file (only markdown, with optional headings)
-            const index = findSectionIndexById(section.id, section.platform)
-            if (index >= 0 && tocSections.value[index]) {
-              tocSections.value[index].items = buildTocItems(files as unknown[], {
-                resolvedUrlWithHeadings: resolvedUrl
-                  ? {
-                      url: resolvedUrl,
-                      headings: fileHeadings,
-                    }
-                  : undefined,
-              })
-            }
-          } else if (files.length > 1) {
-            // Only update docContent if user hasn't selected a document to read
-            // This prevents overriding the user's current reading document
-            if (!selectedUrl.value) {
-              const listHtml = `<h3>Generated Files (${files.length})</h3><ul>${(files as unknown[])
-                .map((f) => {
-                  const rec = f as Record<string, unknown>
-                  return `<li><a href="#" data-url="${escapeHtml(String(rec.url ?? ''))}">${escapeHtml(
-                    String(rec.path ?? rec.name ?? rec.url ?? 'file')
-                  )}</a></li>`
-                })
-                .join('')}</ul>`
-              docContent.value = listHtml
-            }
-            // Update TOC with markdown files only (always update sidebar)
-            const index = findSectionIndexById(section.id, section.platform)
-            if (index >= 0 && tocSections.value[index]) {
-              tocSections.value[index].items = buildTocItems(files as unknown[])
-            }
-          } else {
-            docContent.value = `<pre>${escapeHtml(JSON.stringify(data, null, 2))}</pre>`
-          }
-          loadedFromStream = true
-          await nextTick()
-          if (docContentRef.value) {
-            docContentRef.value.scrollToTop()
-          }
-
-          // Fetch title from first file if available (only for multiple files)
-          if (files.length > 1 && files.length > 0) {
-            const firstFile = files[0] as Record<string, unknown>
-            const url = typeof firstFile.url === 'string' ? firstFile.url : undefined
-            if (url) {
-              try {
-                const resolved = resolveBackendStaticUrl(String(url))
-                const response = await fetch(resolved)
-                if (response.ok) {
-                  const content = await response.text()
-                  const title = extractTitleFromMarkdown(content)
-                  if (title) {
-                    section.title = title
-                  } else {
-                    section.title = section.repo
-                  }
-                }
-              } catch (e) {
-                console.error('Failed to fetch title:', e)
-                section.title = section.repo
-              }
-            }
-          }
-        }
-      },
-      { signal: controller.signal }
-    )
-
-    if (!loadedFromStream && lastEvent?.code === 200) {
-      const data = lastEvent.data as StreamData | undefined
-      // Render files or data summary instead of fetching /wikis
-      const files = (data as unknown as Record<string, unknown>)?.files || []
-      if (Array.isArray(files) && files.length === 1) {
-        // Directly load the single file
-        const file = files[0] as Record<string, unknown>
-        const url = typeof file.url === 'string' ? file.url : undefined
-        if (url) {
-          try {
-            const response = await fetch(resolveBackendStaticUrl(url))
-            if (response.ok) {
-              const content = await response.text()
-              const isMd = typeof url === 'string' && /\.md$/i.test(url)
-              let fileHeadings: HeadingItem[] | undefined = undefined
-              let resolvedUrl = ''
-              if (url) resolvedUrl = resolveBackendStaticUrl(url)
-              if (isMd || content.trim().startsWith('#') || content.includes('\n# ')) {
-                const { html, headings } = renderMarkdown(content)
-                docContent.value = withPartialNotice(html, url)
-                fileHeadings = headings.map((h) => ({ level: h.level, title: h.title, id: h.id }))
-                const title = extractTitleFromMarkdown(content)
-                section.title = title || section.repo
-              } else {
-                docContent.value = withPartialNotice(`<pre>${escapeHtml(content)}</pre>`, url)
-                const title = extractTitleFromMarkdown(content)
-                if (title) section.title = title
-                else section.title = section.repo
-              }
-              // populate TOC linking and attach headings if present (markdown only)
-              section.items = buildTocItems(files as unknown[], {
-                resolvedUrlWithHeadings: resolvedUrl
-                  ? { url: resolvedUrl, headings: fileHeadings }
-                  : undefined,
-              })
-            } else {
-              docContent.value = `<p>Failed to load document: ${response.status}</p>`
-            }
-          } catch (error) {
-            docContent.value = `<p>Error loading document: ${String(error)}</p>`
-          }
-        }
-        // Populate TOC with markdown files only
-        section.items = buildTocItems(files as unknown[])
-      } else if (Array.isArray(files) && files.length > 1) {
-        // Only update docContent if user hasn't selected a document to read
-        if (!selectedUrl.value) {
-          docContent.value = `<h3>Generated Files (${files.length})</h3><ul>${(files as unknown[])
-            .map((f) => {
-              const rec = f as Record<string, unknown>
-              return `<li>${escapeHtml(String(rec.path ?? rec.name ?? rec.url ?? 'file'))}</li>`
-            })
-            .join('')}</ul>`
-        }
-        // Update TOC with markdown files only (always update sidebar)
-        section.items = buildTocItems(files as unknown[])
-      } else {
-        docContent.value = `<pre>${escapeHtml(JSON.stringify(data || lastEvent, null, 2))}</pre>`
-      }
-      await nextTick()
-      if (docContentRef.value) {
-        docContentRef.value.scrollToTop()
-      }
-
-      // Fetch title from first file if available (only for multiple files)
-      if (Array.isArray(files) && files.length > 1 && files.length > 0) {
-        const firstFile = files[0] as Record<string, unknown>
-        const url = typeof firstFile.url === 'string' ? firstFile.url : undefined
-        if (url) {
-          try {
-            const response = await fetch(resolveBackendStaticUrl(String(url)))
-            if (response.ok) {
-              const content = await response.text()
-              const title = extractTitleFromMarkdown(content)
-              if (title) {
-                section.title = title
-              } else {
-                section.title = section.repo
-              }
-            }
-          } catch (e) {
-            console.error('Failed to fetch title:', e)
-            section.title = section.repo
-          }
-        }
-      }
-    }
-  } catch (error) {
-    if (controller.signal.aborted) {
-      return
-    }
-    const message = error instanceof Error ? error.message : 'Failed to stream documentation.'
-    progressLogs.value.push(message)
-    console.error('Failed to stream documentation:', error)
-  } finally {
-    if (!controller.signal.aborted) {
-      isStreaming.value = false
-      activeGenerationTaskId.value = null
-    }
-    if (streamController.value === controller) {
-      streamController.value = null
-    }
   }
 }
 
@@ -1038,8 +394,8 @@ const handleTaskEvent = async (
       if (isTerminalTaskStatus(detail.runtime_snapshot.status)) {
         await finishTaskFlow(section, detail)
       }
-    } catch (err) {
-      console.debug('Failed to refresh generation task after event', err)
+    } catch {
+      // The polling fallback below keeps the generation state moving.
     }
   }
 
@@ -1090,8 +446,8 @@ const resumeGenerationTask = async (section: TocSection, taskId: string) => {
               clearInterval(fallback)
               await finishTaskFlow(section, next)
             }
-          } catch (pollError) {
-            console.debug('Task polling fallback failed', pollError)
+          } catch {
+            // Keep polling; transient refresh failures are retried on the next tick.
           }
         }, 2500)
       } else {
@@ -1114,10 +470,6 @@ const resumeGenerationTask = async (section: TocSection, taskId: string) => {
 }
 
 async function loadDocumentation(section: TocSection, needUpdate = false) {
-  if (useLegacyGenerationStream) {
-    await loadDocumentationLegacy(section, needUpdate)
-    return
-  }
   if (!section) return
 
   stopGenerationPolling()
@@ -1201,11 +553,13 @@ async function initializeDocumentation(section: TocSection) {
       // Documentation exists, load it directly
       currentProgress.value = 100
       progressLogs.value.push('✅ Documentation loaded')
-      const index = findSectionIndexById(section.id, section.platform)
+      const index = findSectionIndexByIdentity(section)
       if (index >= 0 && tocSections.value[index]) {
-        tocSections.value[index].items = buildTocItems(files)
+        tocSections.value[index].items = buildTocItems(files, {
+          resolveUrl: resolveBackendStaticUrl,
+        })
       }
-      const firstFile = findFirstMarkdownFile(section.items)
+      const firstFile = findFirstMarkdownFile(tocSections.value[index]?.items)
       if (firstFile) {
         await selectItemByNode(firstFile)
       }
@@ -1215,9 +569,10 @@ async function initializeDocumentation(section: TocSection) {
       progressLogs.value = ['本地文档已不存在，请返回历史页刷新。']
       docContent.value =
         '<h3>文档已不存在</h3><p>这个历史记录对应的本地文档已经被删除或移动。请返回历史页刷新列表，或从首页重新生成文档。</p><p><a href="/history">返回历史页</a></p>'
-      tocSections.value = tocSections.value.map((item) =>
-        item.id === section.id ? { ...item, items: [] } : item
-      )
+      const index = findSectionIndexByIdentity(section)
+      if (index >= 0 && tocSections.value[index]) {
+        tocSections.value[index].items = []
+      }
       selectedUrl.value = null
       isStreaming.value = false
     } else {
@@ -1293,46 +648,14 @@ async function pollGeneratedFiles(section: TocSection) {
   await pollWikiFiles(section)
 }
 
-// Collect all headings from the TOC tree recursively
-function collectHeadingsMap(items?: FileItem[]): Map<string, HeadingItem[]> {
-  const map = new Map<string, HeadingItem[]>()
-  if (!items) return map
-  const walk = (nodes: FileItem[]) => {
-    for (const node of nodes) {
-      if (!node.isDir && node.url && node.headings && node.headings.length) {
-        map.set(node.url, node.headings)
-      }
-      if (node.children) walk(node.children)
-    }
-  }
-  walk(items)
-  return map
-}
-
-// Restore headings to the new TOC tree
-function restoreHeadingsToItems(items: FileItem[], headingsMap: Map<string, HeadingItem[]>) {
-  const walk = (nodes: FileItem[]) => {
-    for (const node of nodes) {
-      if (!node.isDir && node.url) {
-        const headings = headingsMap.get(node.url)
-        if (headings) {
-          node.headings = headings
-        }
-      }
-      if (node.children) walk(node.children)
-    }
-  }
-  walk(items)
-}
-
 // Update TOC with new files while preserving existing headings
 function updateTocWithNewFiles(section: TocSection, newFiles: unknown[]) {
-  const index = findSectionIndexById(section.id, section.platform)
+  const index = findSectionIndexByIdentity(section)
   if (index >= 0 && tocSections.value[index]) {
     // Collect existing headings before rebuilding
     const existingHeadings = collectHeadingsMap(tocSections.value[index].items)
     // Rebuild TOC with new files
-    const newItems = buildTocItems(newFiles)
+    const newItems = buildTocItems(newFiles, { resolveUrl: resolveBackendStaticUrl })
     // Restore headings to matching items
     restoreHeadingsToItems(newItems, existingHeadings)
     tocSections.value[index].items = newItems
@@ -1340,18 +663,6 @@ function updateTocWithNewFiles(section: TocSection, newFiles: unknown[]) {
 }
 
 // Find first markdown file
-function findFirstMarkdownFile(items?: FileItem[]): FileItem | null {
-  if (!items || items.length === 0) return null
-  for (const item of items) {
-    if (!item.isDir && item.url) return item
-    if (item.children) {
-      const found = findFirstMarkdownFile(item.children)
-      if (found) return found
-    }
-  }
-  return null
-}
-
 const handleProgressActivate = async () => {
   if (!isStreaming.value || !progressIsMini.value) return
   progressExpanded.value = true
@@ -1463,49 +774,24 @@ onUnmounted(() => {
   }
 })
 
-const normalizeReferencePath = (value?: string | null) =>
-  String(value || '')
-    .replace(/\\/g, '/')
-    .replace(/^\/+/, '')
-    .split('#')[0]
-
 const findTocItemByReference = (reference: RagSource): FileItem | null => {
-  const refUrl = reference.url ? resolveBackendStaticUrl(reference.url).split('#')[0] : ''
-  const refPath = normalizeReferencePath(reference.path)
-  const refUrlPath = normalizeReferencePath(reference.url)
-
-  const visit = (items?: FileItem[]): FileItem | null => {
-    for (const item of items || []) {
-      if (item.isDir) {
-        const child = visit(item.children)
-        if (child) return child
-        continue
-      }
-
-      const itemUrl = item.url ? resolveBackendStaticUrl(item.url).split('#')[0] : ''
-      const itemFullPath = normalizeReferencePath(item.fullPath)
-      const itemUrlPath = normalizeReferencePath(item.url)
-
-      if (refUrl && itemUrl === refUrl) return item
-      if (refPath && itemFullPath === refPath) return item
-      if (refPath && itemUrlPath.endsWith(`/${refPath}`)) return item
-      if (refUrlPath && itemUrlPath.endsWith(refUrlPath)) return item
-    }
-    return null
-  }
-
+  const resolveUrl = resolveBackendStaticUrl
   for (const section of tocSections.value) {
     if (
       section.owner === owner.value &&
       section.repo === repoName.value &&
       section.platform === repoPlatform.value
     ) {
-      const found = visit(section.items)
+      const found = matchTocItemByReference(section.items, reference, { resolveUrl })
       if (found) return found
     }
   }
 
-  return visit(tocSections.value.flatMap((section) => section.items || []))
+  return matchTocItemByReference(
+    tocSections.value.flatMap((section) => section.items || []),
+    reference,
+    { resolveUrl }
+  )
 }
 
 const selectItemByNode = async (item: FileItem) => {
@@ -1598,7 +884,6 @@ const emit = defineEmits<{
 const handleSend = async () => {
   if (!query.value) return
   const text = query.value
-  console.debug('[RepoDetail] handleSend called:', text)
   emit('send', text)
   query.value = ''
 
@@ -1608,7 +893,6 @@ const handleSend = async () => {
   try {
     const inst = largeChatRef.value as unknown as { receiveMessage?: (text: string) => void }
     if (inst && typeof inst.receiveMessage === 'function') {
-      console.debug('[RepoDetail] forwarding to LargeChat.receiveMessage')
       inst.receiveMessage(text)
     }
   } catch (err) {
@@ -1639,10 +923,6 @@ const handleOpenReference = async (reference: RagSource) => {
   if (target) {
     window.open(resolveBackendStaticUrl(target), '_blank', 'noopener')
   }
-}
-
-const handleNewRepo = () => {
-  router.push('/')
 }
 
 const openRepoInNewTab = () => {
@@ -1801,15 +1081,16 @@ const openRepoInNewTab = () => {
 }
 
 .chat-replace {
-  /* overlay the entire content-wrapper */
-  position: absolute;
-  top: 0;
+  position: fixed;
+  top: calc(var(--controls-clearance) + var(--space-2));
   left: 0;
-  width: 100%;
-  height: 100%;
+  right: 0;
+  bottom: 0;
+  width: auto;
+  height: auto;
   display: flex;
   align-items: flex-start;
-  justify-content: center;
+  justify-content: flex-start;
   z-index: 1150;
   pointer-events: auto;
 }

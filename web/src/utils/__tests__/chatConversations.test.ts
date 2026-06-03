@@ -5,10 +5,12 @@ import {
   canApplyStreamEvent,
   createDefaultChatState,
   createPersistScheduler,
+  deleteConversation,
   DEFAULT_CHAT_TITLE,
   generateConversationTitle,
   migrateStoredChatState,
   persistChatState,
+  pruneConversations,
   repairV2,
   startUserTurn,
   touchConversation,
@@ -148,6 +150,126 @@ describe('chat conversation storage', () => {
     expect(buildStorageKey('git hub', 'moe', 'owner/name', 'repo:demo')).toBe(
       'largechat:git%20hub:moe:owner%2Fname:repo%3Ademo'
     )
+  })
+
+  it('deletes an inactive conversation without changing the active conversation', () => {
+    const state: ChatState = {
+      activeConversationId: 'conv-active',
+      conversations: [
+        makeConversation('conv-active', [], { updatedAt: 10 }),
+        makeConversation('conv-old', [], { updatedAt: 20 }),
+      ],
+    }
+
+    const next = deleteConversation(state, 'conv-old')
+
+    expect(next.activeConversationId).toBe('conv-active')
+    expect(next.conversations.map((conversation) => conversation.id)).toEqual(['conv-active'])
+  })
+
+  it('switches to the most recently updated remaining conversation when deleting the active one', () => {
+    const state: ChatState = {
+      activeConversationId: 'conv-active',
+      conversations: [
+        makeConversation('conv-active', [], { updatedAt: 30 }),
+        makeConversation('conv-newest', [], { updatedAt: 20 }),
+        makeConversation('conv-oldest', [], { updatedAt: 10 }),
+      ],
+    }
+
+    const next = deleteConversation(state, 'conv-active')
+
+    expect(next.activeConversationId).toBe('conv-newest')
+    expect(next.conversations.map((conversation) => conversation.id)).toEqual([
+      'conv-newest',
+      'conv-oldest',
+    ])
+  })
+
+  it('creates a default conversation when deleting the last conversation', () => {
+    const next = deleteConversation(
+      {
+        activeConversationId: 'conv-only',
+        conversations: [makeConversation('conv-only', [])],
+      },
+      'conv-only',
+      { now: 50, idFactory: makeIdFactory(), welcomeText: 'Welcome' }
+    )
+
+    expect(next.conversations).toHaveLength(1)
+    expect(next.activeConversationId).toBe(next.conversations[0].id)
+    expect(next.conversations[0].messages[0]).toMatchObject({
+      role: 'assistant',
+      text: 'Welcome',
+      isWelcome: true,
+    })
+  })
+})
+
+describe('pruneConversations over the cap', () => {
+  it('keeps the active conversation plus the newest others, dropping a newer one if needed (P1)', () => {
+    const state: ChatState = {
+      activeConversationId: 'conv-active-old',
+      conversations: [
+        makeConversation('conv-a', [], { updatedAt: 100 }),
+        makeConversation('conv-b', [], { updatedAt: 90 }),
+        makeConversation('conv-c', [], { updatedAt: 80 }),
+        makeConversation('conv-active-old', [], { updatedAt: 70 }),
+        makeConversation('conv-e', [], { updatedAt: 60 }),
+      ],
+    }
+
+    const pruned = pruneConversations(state, 3)
+
+    // Active is preserved even though it is older than the cap cutoff; the newest
+    // (max - 1) others fill the rest. conv-c is newer than the active conversation
+    // but is intentionally dropped — this is the deliberate cost of never deleting
+    // the conversation the user is currently viewing. Do not "fix" this into a plain
+    // newest-max slice; that would silently delete the active conversation.
+    expect(pruned.conversations.map((conversation) => conversation.id)).toEqual([
+      'conv-a',
+      'conv-b',
+      'conv-active-old',
+    ])
+    expect(pruned.activeConversationId).toBe('conv-active-old')
+    expect(pruned.conversations.some((conversation) => conversation.id === 'conv-c')).toBe(false)
+  })
+
+  it('keeps the newest conversations when the active one is already recent', () => {
+    const state: ChatState = {
+      activeConversationId: 'conv-a',
+      conversations: [
+        makeConversation('conv-a', [], { updatedAt: 100 }),
+        makeConversation('conv-b', [], { updatedAt: 90 }),
+        makeConversation('conv-c', [], { updatedAt: 80 }),
+        makeConversation('conv-d', [], { updatedAt: 70 }),
+      ],
+    }
+
+    const pruned = pruneConversations(state, 3)
+
+    expect(pruned.conversations.map((conversation) => conversation.id)).toEqual([
+      'conv-a',
+      'conv-b',
+      'conv-c',
+    ])
+    expect(pruned.activeConversationId).toBe('conv-a')
+  })
+
+  it('returns every conversation when under the cap', () => {
+    const state: ChatState = {
+      activeConversationId: 'conv-a',
+      conversations: [makeConversation('conv-a', []), makeConversation('conv-b', [])],
+    }
+
+    const pruned = pruneConversations(state)
+
+    expect(pruned.conversations).toHaveLength(2)
+    expect(pruned.conversations.map((conversation) => conversation.id).sort()).toEqual([
+      'conv-a',
+      'conv-b',
+    ])
+    expect(pruned.activeConversationId).toBe('conv-a')
   })
 })
 

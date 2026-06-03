@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import {
   buildRepoDetailLocation,
   findRepoRouteSectionIndex,
+  findRepoRouteSectionIndexByIdentity,
   hasRepoRouteQueryIdentity,
   resolveRepoRoute,
 } from '../repoRoute'
@@ -66,6 +67,15 @@ describe('repo route helpers', () => {
         allowLegacyIdFallback: false,
       })
     ).toBe(-1)
+  })
+
+  it('matches the exact section identity when same-platform sections share a legacy repoId', () => {
+    const sections = [
+      { id: 'a_b_c', owner: 'a_b', repo: 'c', platform: 'github' },
+      { id: 'a_b_c', owner: 'a', repo: 'b_c', platform: 'github' },
+    ]
+
+    expect(findRepoRouteSectionIndexByIdentity(sections, sections[1])).toBe(1)
   })
 
   it('still falls back by legacy repoId when query fields are absent', () => {

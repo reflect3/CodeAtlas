@@ -42,9 +42,6 @@
         <i :class="props.isLoading ? 'fas fa-stop-circle' : 'fas fa-arrow-right'"></i>
       </button>
     </div>
-    <button class="new-repo" @click="handleNewRepo" aria-label="New repo">
-      <span class="plus">+</span>
-    </button>
   </div>
 </template>
 
@@ -69,7 +66,6 @@ const props = withDefaults(defineProps<Props>(), {
 const emit = defineEmits<{
   (e: 'update:modelValue', value: string): void
   (e: 'send'): void
-  (e: 'new-repo'): void
   (e: 'update:mode', value: RagMode): void
   (e: 'mode-change', value: RagMode): void
   (e: 'abort'): void
@@ -110,10 +106,6 @@ const handleSend = () => {
 const handleInput = (event: Event) => {
   const target = event.target as HTMLInputElement
   emit('update:modelValue', target.value)
-}
-
-const handleNewRepo = () => {
-  emit('new-repo')
 }
 
 const selectMode = (value: RagMode) => {
@@ -309,37 +301,5 @@ const handleAbort = () => {
 .send-btn:hover {
   color: var(--text-color);
   background: var(--hover-bg);
-}
-
-.new-repo {
-  width: 40px;
-  height: 40px;
-  border-radius: 50%;
-  background: var(--card-bg);
-  border: 2px solid var(--border-color);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  box-shadow: 0 2px 8px var(--shadow-color);
-  transition: all 0.2s ease;
-  color: var(--text-color);
-}
-
-.new-repo:hover {
-  background: var(--hover-bg);
-  border-color: var(--border-color);
-  transform: scale(1.05);
-}
-
-.new-repo .plus {
-  font-size: 20px;
-  line-height: 1;
-  color: var(--text-color);
-  transition: transform 0.3s ease;
-}
-
-.new-repo:hover .plus {
-  transform: rotate(90deg);
 }
 </style>

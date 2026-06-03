@@ -1,4 +1,4 @@
-import type { RagChatMessage, RagDocMode } from './request'
+import type { RagChatMessage, RagCodeReference, RagDocMode } from './request'
 
 export type ChatMessageStatus = 'complete' | 'streaming' | 'aborted' | 'error'
 
@@ -10,6 +10,8 @@ export type StoredRagSource = {
   doc_mode?: RagDocMode
 }
 
+export type StoredRagCodeReference = Partial<RagCodeReference>
+
 export type ChatMessage = {
   id: string
   role: 'user' | 'assistant'
@@ -19,6 +21,7 @@ export type ChatMessage = {
   isWelcome?: boolean
   sources?: string[]
   references?: StoredRagSource[]
+  codeReferences?: StoredRagCodeReference[]
 }
 
 export type ChatConversation = {
@@ -89,6 +92,7 @@ type UpdateAssistantOptions = RepairOptions & {
   status?: ChatMessageStatus
   sources?: string[]
   references?: StoredRagSource[]
+  codeReferences?: StoredRagCodeReference[]
   appendText?: boolean
   appendThinking?: boolean
   touchUpdatedAt?: boolean
@@ -155,6 +159,9 @@ const cloneMessage = (message: ChatMessage): ChatMessage => ({
   thinking: message.thinking,
   sources: message.sources ? [...message.sources] : undefined,
   references: message.references ? message.references.map((source) => ({ ...source })) : undefined,
+  codeReferences: message.codeReferences
+    ? message.codeReferences.map((reference) => ({ ...reference }))
+    : undefined,
 })
 
 export const cloneConversation = (conversation: ChatConversation): ChatConversation => ({
@@ -196,6 +203,7 @@ export const createWelcomeMessage = (options: RepairOptions = {}): ChatMessage =
   isWelcome: true,
   sources: [],
   references: [],
+  codeReferences: [],
 })
 
 export const createConversation = (options: RepairOptions = {}): ChatConversation => {
@@ -237,6 +245,34 @@ export const toStoredRagSources = (sources: unknown): StoredRagSource[] => {
   return sources
     .map((source) => toStoredRagSource(source))
     .filter((source): source is StoredRagSource => Boolean(source))
+}
+
+export const toStoredRagCodeReference = (reference: unknown): StoredRagCodeReference | null => {
+  if (!isRecord(reference)) return null
+
+  const stored: StoredRagCodeReference = {}
+  if (typeof reference.id === 'string') stored.id = reference.id
+  if (typeof reference.path === 'string') stored.path = reference.path
+  if (typeof reference.start_line === 'number' && Number.isFinite(reference.start_line)) {
+    stored.start_line = reference.start_line
+  }
+  if (typeof reference.end_line === 'number' && Number.isFinite(reference.end_line)) {
+    stored.end_line = reference.end_line
+  }
+  if (typeof reference.symbol === 'string') stored.symbol = reference.symbol
+  if (typeof reference.kind === 'string') stored.kind = reference.kind
+  if (typeof reference.branch === 'string') stored.branch = reference.branch
+  if (typeof reference.source_branch === 'string') stored.source_branch = reference.source_branch
+  if (typeof reference.commit === 'string') stored.commit = reference.commit
+
+  return Object.keys(stored).length > 0 ? stored : null
+}
+
+export const toStoredRagCodeReferences = (references: unknown): StoredRagCodeReference[] => {
+  if (!Array.isArray(references)) return []
+  return references
+    .map((reference) => toStoredRagCodeReference(reference))
+    .filter((reference): reference is StoredRagCodeReference => Boolean(reference))
 }
 
 const toStringSources = (sources: unknown): string[] | undefined => {
@@ -284,6 +320,9 @@ const repairMessageList = (
         isWelcome: isWelcome || undefined,
         sources: toStringSources(rawMessage.sources),
         references: toStoredRagSources(rawMessage.references),
+        codeReferences: toStoredRagCodeReferences(
+          rawMessage.codeReferences ?? rawMessage.code_references
+        ),
       }
     })
     .filter((message): message is ChatMessage => Boolean(message))
@@ -337,6 +376,7 @@ export const startUserTurn = (
     status: 'streaming',
     sources: [],
     references: [],
+    codeReferences: [],
   }
 
   return {
@@ -362,6 +402,7 @@ export const startRetryTurn = (
     status: 'streaming',
     sources: [],
     references: [],
+    codeReferences: [],
   }
 
   return {
@@ -403,6 +444,9 @@ export const updateAssistantMessage = (
       references: options.references
         ? options.references.map((reference) => ({ ...reference }))
         : message.references,
+      codeReferences: options.codeReferences
+        ? options.codeReferences.map((reference) => ({ ...reference }))
+        : message.codeReferences,
     }
   })
 
@@ -585,6 +629,30 @@ export const pruneConversations = (
   return {
     activeConversationId: state.activeConversationId,
     conversations: sortConversationsForDisplay(kept).map(cloneConversation),
+  }
+}
+
+export const deleteConversation = (
+  state: ChatState,
+  conversationId: string,
+  options: RepairOptions = {}
+): ChatState => {
+  const remaining = state.conversations
+    .filter((conversation) => conversation.id !== conversationId)
+    .map(cloneConversation)
+
+  if (remaining.length === state.conversations.length) return cloneChatState(state)
+  if (remaining.length === 0) return createDefaultChatState(options)
+
+  const activeConversationId =
+    state.activeConversationId === conversationId ||
+    !remaining.some((conversation) => conversation.id === state.activeConversationId)
+      ? sortConversationsForDisplay(remaining)[0].id
+      : state.activeConversationId
+
+  return {
+    activeConversationId,
+    conversations: remaining,
   }
 }
 

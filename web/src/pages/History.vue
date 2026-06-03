@@ -4,19 +4,79 @@
 
     <div class="history-container">
       <header class="history-header">
-        <h1 class="title">Which repo would you like to understand?</h1>
-        <p class="subtitle">Browse published documentation and recent generation tasks.</p>
+        <div class="header-text">
+          <h1 class="title">Repositories</h1>
+          <p class="subtitle">{{ visibleCount }} of {{ totalCount }} shown</p>
+        </div>
+        <button class="refresh-btn" :disabled="loading" aria-label="Refresh" @click="fetchHistory">
+          <i :class="loading ? 'fas fa-spinner fa-spin' : 'fas fa-rotate-right'"></i>
+        </button>
       </header>
 
-      <div v-if="loading" class="status-text">Loading history...</div>
+      <div v-if="loading && !groupedWikis.length" class="status-text">Loading history...</div>
 
       <template v-else>
         <div v-if="error" class="status-text error">{{ error }}</div>
         <div v-if="notice" class="status-text notice">{{ notice }}</div>
 
-        <div class="grid">
+        <!-- Toolbar: search + status filter + sort. Shown whenever history exists. -->
+        <div v-if="totalCount > 0" class="toolbar">
+          <div class="search-box">
+            <i class="fas fa-magnifying-glass" aria-hidden="true"></i>
+            <input
+              v-model="searchQuery"
+              type="search"
+              placeholder="Search repositories"
+              aria-label="Search repositories"
+            />
+          </div>
+          <div class="toolbar-right">
+            <div class="filters" role="tablist" aria-label="Status filters">
+              <button
+                v-for="filter in statusFilters"
+                :key="filter.key"
+                class="filter-btn"
+                :class="{ active: statusFilter === filter.key }"
+                @click="statusFilter = filter.key"
+              >
+                {{ filter.label }}
+              </button>
+            </div>
+            <select v-model="sortKey" class="sort-select" aria-label="Sort repositories">
+              <option value="recent">Recent</option>
+              <option value="name">Name</option>
+            </select>
+          </div>
+        </div>
+
+        <!-- Empty state: no history at all (and not an error). -->
+        <div v-if="totalCount === 0 && !error" class="empty-state">
+          <i class="fas fa-folder-open empty-icon" aria-hidden="true"></i>
+          <h2>No repositories yet</h2>
+          <p>Generate documentation for a repository and it will show up here.</p>
+          <button class="empty-action" @click="goHome">
+            <i class="fas fa-plus" aria-hidden="true"></i>
+            Add repo
+          </button>
+        </div>
+
+        <!-- Empty state: history exists but nothing matches the current filters. -->
+        <div v-else-if="totalCount > 0 && visibleCount === 0" class="empty-state">
+          <i class="fas fa-magnifying-glass empty-icon" aria-hidden="true"></i>
+          <h2>No repositories match</h2>
+          <p>Try a different search or status filter.</p>
+          <button class="empty-action" @click="clearFilters">Clear filters</button>
+        </div>
+
+        <!-- Repo grid. -->
+        <div v-else-if="totalCount > 0" class="grid">
           <!-- Add repo tile -->
-          <div class="repo-card add-repo-card" @click="goHome" style="animation-delay: 0s">
+          <div
+            class="repo-card add-repo-card"
+            :class="{ 'fly-in': animateIn }"
+            :style="animateIn ? { animationDelay: '0s' } : undefined"
+            @click="goHome"
+          >
             <div class="repo-main">
               <div>
                 <h2 class="repo-name">Add repo</h2>
@@ -38,89 +98,91 @@
 
           <!-- History tiles -->
           <div
-            v-for="(item, index) in groupedWikis"
-            :key="`${item.platform}:${item.owner}/${item.repo}`"
+            v-for="(entry, index) in visibleItems"
+            :key="entry.key"
             class="repo-card"
-            :class="`status-${statusClass(item)}`"
-            :style="{ animationDelay: `${(index + 1) * 0.05}s` }"
-            @click="goDetail(item)"
+            :class="[`status-${entry.view.statusClass}`, { 'fly-in': animateIn }]"
+            :style="animateIn ? { animationDelay: `${(index + 1) * 0.05}s` } : undefined"
+            @click="goDetail(entry.item)"
           >
             <div class="repo-main">
               <div class="repo-title-row">
-                <h2 class="repo-name" :title="`${item.owner} / ${item.repo}`">
-                  <span class="repo-owner">{{ item.owner }}</span>
+                <h2 class="repo-name" :title="`${entry.item.owner} / ${entry.item.repo}`">
+                  <span class="repo-owner">{{ entry.item.owner }}</span>
                   <span class="repo-sep">/</span>
-                  <span class="repo-repo">{{ item.repo }}</span>
+                  <span class="repo-repo">{{ entry.item.repo }}</span>
                 </h2>
-                <span class="history-status" :class="statusClass(item)">
+                <span class="history-status" :class="entry.view.statusClass">
                   <span class="status-dot" aria-hidden="true"></span>
-                  {{ statusLabel(item) }}
+                  {{ entry.view.statusLabel }}
                 </span>
               </div>
               <div class="repo-footer">
                 <div class="mode-selector-wrapper">
                   <div class="mode-toggle">
                     <button
-                      v-for="mode in ['sub', 'moe']"
+                      v-for="mode in DOC_MODES"
                       :key="mode"
                       class="mode-btn"
                       :class="{
-                        active: item.selectedMode === mode,
-                        available: item.modes.includes(mode),
+                        active: entry.item.selectedMode === mode,
+                        available: entry.item.modes.includes(mode),
                       }"
-                      @click.stop="selectMode(item, mode)"
-                      :disabled="!item.modes.includes(mode)"
+                      :disabled="!entry.item.modes.includes(mode)"
+                      @click.stop="selectMode(entry.item, mode)"
                     >
                       {{ mode.toUpperCase() }}
                     </button>
                   </div>
                 </div>
                 <p class="repo-meta">
-                  {{ metaText(item) }}
+                  {{ entry.view.metaText }}
                 </p>
               </div>
             </div>
             <div class="card-actions">
               <div class="action-group">
                 <button
-                  v-if="currentTask(item)"
+                  v-if="entry.view.currentTask"
                   class="enter-btn"
                   aria-label="View task"
                   title="View task"
-                  @click.stop="openCurrentTask(item)"
+                  @click.stop="openCurrentTask(entry.item)"
                 >
                   <i class="fas fa-list"></i>
                 </button>
                 <button
-                  v-if="canRetry(item)"
+                  v-if="entry.view.canRetry"
                   class="enter-btn"
-                  :disabled="isRetrying(item)"
+                  :disabled="isRetrying(entry.view)"
                   aria-label="Retry task"
                   title="Retry task"
-                  @click.stop="retryTask(item)"
+                  @click.stop="retryTask(entry.item)"
                 >
-                  <i :class="isRetrying(item) ? 'fas fa-spinner fa-spin' : 'fas fa-rotate'"></i>
+                  <i
+                    :class="isRetrying(entry.view) ? 'fas fa-spinner fa-spin' : 'fas fa-rotate'"
+                  ></i>
                 </button>
                 <button
-                  v-if="item.currentInfo"
+                  v-if="entry.item.currentInfo"
                   class="enter-btn"
                   aria-label="Open repo"
                   title="Open document"
-                  @click.stop="openDocument(item)"
+                  @click.stop="openDocument(entry.item)"
                 >
                   <i class="fas fa-arrow-right"></i>
                 </button>
               </div>
               <button
-                v-if="canDelete(item)"
+                v-if="entry.view.canDelete"
                 class="delete-btn"
-                :class="{ deleting: isDeleting(item) }"
-                :disabled="isDeleting(item)"
-                :title="deleteButtonTitle(item)"
-                :aria-label="deleteButtonLabel(item)"
-                @click.stop="openDeleteConfirm(item)"
+                :class="{ deleting: isDeleting(entry.item) }"
+                :disabled="isDeleting(entry.item)"
+                :title="isDeleting(entry.item) ? entry.view.deletingLabel : entry.view.deleteLabel"
+                :aria-label="entry.view.deleteLabel"
+                @click.stop="openDeleteConfirm(entry.item)"
               >
-                <i :class="isDeleting(item) ? 'fas fa-spinner fa-spin' : 'fas fa-trash'"></i>
+                <i :class="isDeleting(entry.item) ? 'fas fa-spinner fa-spin' : 'fas fa-trash'"></i>
               </button>
             </div>
           </div>
@@ -130,9 +192,9 @@
 
     <div v-if="deleteTarget" class="modal-backdrop" @click.self="closeDeleteConfirm">
       <div class="confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="delete-title">
-        <h2 id="delete-title">{{ deleteDialogTitle(deleteTarget) }}</h2>
+        <h2 id="delete-title">{{ deleteTargetView?.deleteDialogTitle }}</h2>
         <p>
-          {{ deleteDialogMessage(deleteTarget) }}
+          {{ deleteTargetView?.deleteDialogMessage }}
         </p>
         <div class="dialog-actions">
           <button
@@ -157,7 +219,7 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import TopControls from '../components/TopControls.vue'
 import {
@@ -166,52 +228,37 @@ import {
   listGenerationTasks,
   retryGenerationTask,
   type BaseResponse,
-  type TaskSummary,
 } from '../utils/request'
 import { buildRepoDetailLocation } from '../utils/repoRoute'
-
-type DocMode = 'sub' | 'moe'
-
-interface WikiItem {
-  owner: string
-  repo: string
-  platform?: string
-  wiki_path: string
-  wiki_url: string
-  total_files: number
-  generated_at: string
-  updated_at?: string
-  mode: DocMode
-  artifact_key?: string
-  request_key?: string
-}
-
-interface ModeHistoryState {
-  wiki?: WikiItem
-  task?: TaskSummary
-}
-
-interface GroupedWikiItem {
-  owner: string
-  repo: string
-  platform: string
-  modes: DocMode[]
-  selectedMode: DocMode
-  currentInfo: WikiItem | null
-  allModes: Partial<Record<DocMode, WikiItem>>
-  modeStates: Partial<Record<DocMode, ModeHistoryState>>
-  updatedAt: string
-}
+import {
+  deriveCardView,
+  DOC_MODES,
+  getCurrentTask,
+  groupRepoHistory,
+  isActiveTask,
+  matchesSearch,
+  repoKey,
+  sortItems,
+  type CardView,
+  type DocMode,
+  type GroupedWikiItem,
+  type SortKey,
+  type StatusFilter,
+  type WikiItem,
+} from '../utils/historyView'
 
 interface ListData {
   wikis: WikiItem[]
   total_wikis: number
 }
 
+interface HistoryEntry {
+  key: string
+  item: GroupedWikiItem
+  view: CardView
+}
+
 const router = useRouter()
-const modes: DocMode[] = ['sub', 'moe']
-const wikis = ref<WikiItem[]>([])
-const tasks = ref<TaskSummary[]>([])
 const groupedWikis = ref<GroupedWikiItem[]>([])
 const loading = ref(false)
 const error = ref('')
@@ -219,66 +266,39 @@ const notice = ref('')
 const deletingKeys = ref<Set<string>>(new Set())
 const retryingTaskId = ref<string | null>(null)
 const deleteTarget = ref<GroupedWikiItem | null>(null)
+const animateIn = ref(true)
 
-const repoKey = (platform: string, owner: string, repo: string) => `${platform}:${owner}/${repo}`
-const artifactKey = (platform: string, owner: string, repo: string, mode: DocMode) =>
-  `${platform}:${owner}/${repo}:${mode}`
+const searchQuery = ref('')
+const statusFilter = ref<StatusFilter>('all')
+const sortKey = ref<SortKey>('recent')
 
-const toTimestamp = (value?: string | null) => {
-  if (!value) return 0
-  const parsed = Date.parse(value)
-  return Number.isNaN(parsed) ? 0 : parsed
-}
+const statusFilters: Array<{ key: StatusFilter; label: string }> = [
+  { key: 'all', label: 'All' },
+  { key: 'active', label: 'Active' },
+  { key: 'published', label: 'Published' },
+  { key: 'failed', label: 'Failed' },
+]
 
-const wikiUpdatedAt = (wiki?: WikiItem) => wiki?.updated_at || wiki?.generated_at || ''
+const totalCount = computed(() => groupedWikis.value.length)
 
-const taskUpdatedAt = (task?: TaskSummary) => task?.runtime_snapshot.updated_at || ''
+const visibleItems = computed<HistoryEntry[]>(() => {
+  const searched = groupedWikis.value.filter((item) => matchesSearch(item, searchQuery.value))
+  const sorted = sortItems(searched, sortKey.value)
+  const entries = sorted.map((item) => ({
+    key: repoKey(item.platform, item.owner, item.repo),
+    item,
+    view: deriveCardView(item),
+  }))
+  return statusFilter.value === 'all'
+    ? entries
+    : entries.filter((entry) => entry.view.statusBucket === statusFilter.value)
+})
 
-const isActiveTask = (task?: TaskSummary) => {
-  const status = task?.runtime_snapshot.status
-  return status === 'queued' || status === 'running'
-}
+const visibleCount = computed(() => visibleItems.value.length)
 
-const isRetryableTask = (task?: TaskSummary) => {
-  const status = task?.runtime_snapshot.status
-  return status === 'failed' || status === 'canceled'
-}
-
-const newerTask = (left?: TaskSummary, right?: TaskSummary) => {
-  if (!left) return right
-  if (!right) return left
-  return toTimestamp(right.runtime_snapshot.updated_at) >
-    toTimestamp(left.runtime_snapshot.updated_at)
-    ? right
-    : left
-}
-
-const chooseDisplayedTask = (current: TaskSummary | undefined, candidate: TaskSummary) => {
-  if (!current) return candidate
-  const currentActive = isActiveTask(current)
-  const candidateActive = isActiveTask(candidate)
-  if (candidateActive && !currentActive) return candidate
-  if (currentActive && !candidateActive) return current
-  if (candidateActive && currentActive && current.task_id !== candidate.task_id) {
-    console.warn('Multiple active generation tasks found for one artifact key.', {
-      current_task_id: current.task_id,
-      candidate_task_id: candidate.task_id,
-      artifact_key: candidate.request_snapshot.artifact_key,
-    })
-  }
-  return newerTask(current, candidate)!
-}
-
-const wikiMatchesTask = (wiki: WikiItem | undefined, task: TaskSummary | undefined) => {
-  if (!wiki || !task) return false
-  const req = task.request_snapshot.normalized_request
-  const expectedArtifactKey =
-    wiki.artifact_key || artifactKey(req.platform, req.owner, req.repo, req.doc_mode)
-  return (
-    expectedArtifactKey === task.request_snapshot.artifact_key &&
-    (!wiki.request_key || wiki.request_key === task.request_snapshot.request_key)
-  )
-}
+const deleteTargetView = computed(() =>
+  deleteTarget.value ? deriveCardView(deleteTarget.value) : null
+)
 
 const fetchHistory = async () => {
   loading.value = true
@@ -289,16 +309,13 @@ const fetchHistory = async () => {
       listDocs() as Promise<BaseResponse<ListData>>,
       listGenerationTasks(100),
     ])
-    const res = docsRes
-    if (res.code !== 200) {
-      throw new Error(res.message || 'Failed to load history')
+    if (docsRes.code !== 200) {
+      throw new Error(docsRes.message || 'Failed to load history')
     }
     if (tasksRes.code !== 200) {
       throw new Error(tasksRes.message || 'Failed to load generation tasks')
     }
-    wikis.value = res.data?.wikis || []
-    tasks.value = tasksRes.data?.tasks || []
-    groupWikisByRepo()
+    groupedWikis.value = groupRepoHistory(docsRes.data?.wikis || [], tasksRes.data?.tasks || [])
   } catch (err) {
     console.error(err)
     error.value = '加载历史仓库失败，请稍后重试。'
@@ -307,104 +324,14 @@ const fetchHistory = async () => {
   }
 }
 
-const groupWikisByRepo = () => {
-  const grouped = new Map<string, GroupedWikiItem>()
-
-  const ensureGroup = (platform: string, owner: string, repo: string) => {
-    const key = repoKey(platform, owner, repo)
-    if (!grouped.has(key)) {
-      grouped.set(key, {
-        owner,
-        repo,
-        platform,
-        modes: [],
-        selectedMode: 'sub',
-        currentInfo: null,
-        allModes: {},
-        modeStates: {},
-        updatedAt: '',
-      })
-    }
-    return grouped.get(key)!
-  }
-
-  const addMode = (item: GroupedWikiItem, mode: DocMode) => {
-    if (!item.modes.includes(mode)) item.modes.push(mode)
-  }
-
-  for (const wiki of wikis.value) {
-    if (wiki.total_files <= 0) continue
-    if (!modes.includes(wiki.mode)) continue
-    const platform = wiki.platform || 'github'
-    const item = ensureGroup(platform, wiki.owner, wiki.repo)
-    addMode(item, wiki.mode)
-    item.allModes[wiki.mode] = wiki
-    item.modeStates[wiki.mode] = {
-      ...(item.modeStates[wiki.mode] || {}),
-      wiki,
-    }
-  }
-
-  for (const task of tasks.value) {
-    const req = task.request_snapshot.normalized_request
-    if (!modes.includes(req.doc_mode)) continue
-    const item = ensureGroup(req.platform, req.owner, req.repo)
-    const mode = req.doc_mode
-
-    const state = item.modeStates[mode] || {}
-    if (task.runtime_snapshot.status === 'succeeded') {
-      if (state.wiki && !wikiMatchesTask(state.wiki, task)) {
-        console.warn('Succeeded task does not match published wiki metadata.', {
-          task_id: task.task_id,
-          artifact_key: task.request_snapshot.artifact_key,
-          request_key: task.request_snapshot.request_key,
-          wiki_artifact_key: state.wiki?.artifact_key,
-          wiki_request_key: state.wiki?.request_key,
-        })
-        continue
-      }
-      addMode(item, mode)
-      state.task = chooseDisplayedTask(state.task, task)
-    } else {
-      addMode(item, mode)
-      state.task = chooseDisplayedTask(state.task, task)
-    }
-    item.modeStates[mode] = state
-  }
-
-  grouped.forEach((item) => {
-    item.modes = modes.filter((mode) => item.modes.includes(mode))
-    const activeMode = item.modes.find((mode) => isActiveTask(item.modeStates[mode]?.task))
-    const publishedMode = item.modes.find((mode) => item.modeStates[mode]?.wiki)
-    const taskMode = item.modes.find((mode) => item.modeStates[mode]?.task)
-    item.selectedMode = activeMode || publishedMode || taskMode || 'sub'
-    item.currentInfo = item.allModes[item.selectedMode] || null
-
-    const latest = item.modes.reduce((max, mode) => {
-      const state = item.modeStates[mode]
-      return Math.max(
-        max,
-        toTimestamp(wikiUpdatedAt(state?.wiki)),
-        toTimestamp(taskUpdatedAt(state?.task))
-      )
-    }, 0)
-    item.updatedAt = latest ? new Date(latest).toISOString() : ''
-  })
-
-  groupedWikis.value = Array.from(grouped.values())
-    .filter((item) => item.modes.length > 0)
-    .sort((left, right) => toTimestamp(right.updatedAt) - toTimestamp(left.updatedAt))
-}
-
-const selectMode = (item: GroupedWikiItem, mode: string) => {
-  if (mode !== 'sub' && mode !== 'moe') return
+const selectMode = (item: GroupedWikiItem, mode: DocMode) => {
   if (!item.modes.includes(mode)) return
   item.selectedMode = mode
   item.currentInfo = item.allModes[mode] || null
 }
 
 const goDetail = (item: GroupedWikiItem) => {
-  const task = currentTask(item)
+  const task = getCurrentTask(item)
   if ((task && isActiveTask(task)) || !item.currentInfo) {
     openCurrentTask(item)
     return
@@ -430,7 +357,7 @@ const openTask = (taskId: string) => {
 }
 
 const openCurrentTask = (item: GroupedWikiItem) => {
-  const task = currentTask(item)
+  const task = getCurrentTask(item)
   if (task) openTask(task.task_id)
 }
 
@@ -438,101 +365,18 @@ const goHome = () => {
   router.push({ name: 'Home' })
 }
 
-const formatTime = (iso: string | undefined) => {
-  if (!iso) return ''
-  const d = new Date(iso)
-  if (Number.isNaN(d.getTime())) return iso
-  return d.toLocaleString()
+const clearFilters = () => {
+  searchQuery.value = ''
+  statusFilter.value = 'all'
 }
 
-const isDeleting = (item: GroupedWikiItem) =>
-  deletingKeys.value.has(repoKey(item.platform, item.owner, item.repo))
+const isDeleting = (item: GroupedWikiItem | null) =>
+  item ? deletingKeys.value.has(repoKey(item.platform, item.owner, item.repo)) : false
 
-const currentState = (item: GroupedWikiItem) => item.modeStates[item.selectedMode]
-
-const currentTask = (item: GroupedWikiItem) => currentState(item)?.task || null
-
-const hasPublishedDocs = (item: GroupedWikiItem) => Boolean(item.currentInfo)
-
-const canRetry = (item: GroupedWikiItem) => isRetryableTask(currentTask(item) || undefined)
-
-const isRetrying = (item: GroupedWikiItem) => currentTask(item)?.task_id === retryingTaskId.value
-
-const hasTerminalTaskOnly = (item: GroupedWikiItem) => {
-  const task = currentTask(item)
-  return Boolean(task && !item.currentInfo && !isActiveTask(task))
-}
-
-const canDelete = (item: GroupedWikiItem) => hasPublishedDocs(item) || hasTerminalTaskOnly(item)
-
-const deleteButtonLabel = (item: GroupedWikiItem) =>
-  hasPublishedDocs(item) ? 'Delete repo' : 'Delete repo history'
-
-const deleteButtonTitle = (item: GroupedWikiItem) =>
-  isDeleting(item)
-    ? hasPublishedDocs(item)
-      ? 'Deleting repo'
-      : 'Deleting task history'
-    : deleteButtonLabel(item)
-
-const deleteDialogTitle = (item: GroupedWikiItem) =>
-  hasPublishedDocs(item) ? 'Delete repository?' : 'Delete repository history?'
-
-const deleteDialogMessage = (item: GroupedWikiItem) =>
-  hasPublishedDocs(item)
-    ? `${item.owner} / ${item.repo} 的本地文档、克隆仓库和索引会被删除。`
-    : `${item.owner} / ${item.repo} 的终态任务记录、克隆仓库和缓存会被删除。`
-
-const statusLabel = (item: GroupedWikiItem) => {
-  const task = currentTask(item)
-  if (task?.runtime_snapshot.status === 'running' && task.runtime_snapshot.cancel_requested) {
-    return 'canceling'
-  }
-  if (task?.runtime_snapshot.status === 'queued' && task.runtime_snapshot.queue_position) {
-    return `queued #${task.runtime_snapshot.queue_position}`
-  }
-  if (task && task.runtime_snapshot.status !== 'succeeded') {
-    return task.runtime_snapshot.status
-  }
-  if (
-    task?.runtime_snapshot.status === 'succeeded' &&
-    !wikiMatchesTask(item.currentInfo || undefined, task)
-  ) {
-    return 'succeeded'
-  }
-  return item.currentInfo ? 'published' : 'task'
-}
-
-const statusClass = (item: GroupedWikiItem) => {
-  const task = currentTask(item)
-  if (task?.runtime_snapshot.status === 'running' && task.runtime_snapshot.cancel_requested)
-    return 'canceling'
-  return task?.runtime_snapshot.status || 'published'
-}
-
-const metaText = (item: GroupedWikiItem) => {
-  const task = currentTask(item)
-  if (task && isActiveTask(task)) {
-    const snapshot = task.runtime_snapshot
-    return `${snapshot.stage} · ${snapshot.progress}% · ${formatTime(snapshot.updated_at)}`
-  }
-  if (task && isRetryableTask(task)) {
-    const prefix = item.currentInfo
-      ? `${item.currentInfo.total_files} files · last task`
-      : task.runtime_snapshot.status
-    return `${prefix} · ${formatTime(task.runtime_snapshot.updated_at)}`
-  }
-  if (task?.runtime_snapshot.status === 'succeeded' && !item.currentInfo) {
-    return `Succeeded · ${formatTime(task.runtime_snapshot.updated_at)}`
-  }
-  if (item.currentInfo) {
-    return `${item.currentInfo.total_files || 0} files · ${formatTime(wikiUpdatedAt(item.currentInfo))}`
-  }
-  return formatTime(item.updatedAt)
-}
+const isRetrying = (view: CardView) => view.currentTask?.task_id === retryingTaskId.value
 
 const retryTask = async (item: GroupedWikiItem) => {
-  const task = currentTask(item)
+  const task = getCurrentTask(item)
   if (!task || retryingTaskId.value) return
   retryingTaskId.value = task.task_id
   error.value = ''
@@ -611,8 +455,14 @@ const confirmDelete = async () => {
   }
 }
 
-onMounted(() => {
-  void fetchHistory()
+onMounted(async () => {
+  await fetchHistory()
+  await nextTick()
+  // Play the fly-in once on first load; later filter/search/sort re-renders
+  // must not replay the animation.
+  window.setTimeout(() => {
+    animateIn.value = false
+  }, 600)
 })
 </script>
 
@@ -629,20 +479,192 @@ onMounted(() => {
   padding: var(--controls-clearance) var(--page-pad-x) var(--space-10);
 }
 
+.history-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: var(--space-4);
+  margin-bottom: 18px;
+}
+
 .title {
   font-size: 24px;
   font-weight: 600;
-  margin: 0 0 8px;
+  margin: 0 0 4px;
+  line-height: 1.3;
 }
 
 .subtitle {
   margin: 0;
-  font-size: 14px;
+  font-size: 13px;
   color: var(--subtitle-color);
 }
 
-.history-header {
-  margin-bottom: 24px;
+.refresh-btn {
+  width: 36px;
+  height: 36px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  border: 1px solid var(--border-color);
+  background: var(--card-bg);
+  color: var(--text-color);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: all 0.2s ease;
+}
+
+.refresh-btn:hover:not(:disabled) {
+  border-color: rgba(0, 0, 0, 0.18);
+  background: var(--hover-bg, var(--card-bg));
+  transform: translateY(-1px);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.06);
+}
+
+.refresh-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 20px;
+}
+
+.toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.search-box {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 34px;
+  padding: 0 12px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  background: var(--input-bg);
+  color: var(--subtitle-color);
+  flex: 1 1 220px;
+  min-width: 200px;
+  max-width: 360px;
+}
+
+.search-box i {
+  font-size: 12px;
+}
+
+.search-box input {
+  border: none;
+  background: transparent;
+  outline: none;
+  color: var(--text-color);
+  font-size: 13px;
+  width: 100%;
+}
+
+.search-box input::placeholder {
+  color: var(--subtitle-color);
+}
+
+.filters {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.filter-btn {
+  height: 34px;
+  padding: 0 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-color);
+  background: transparent;
+  color: var(--text-color);
+  cursor: pointer;
+  font-size: 13px;
+  transition: all 0.2s ease;
+}
+
+.filter-btn:hover:not(.active) {
+  background: var(--hover-bg, rgba(0, 0, 0, 0.04));
+  border-color: rgba(0, 0, 0, 0.15);
+}
+
+.filter-btn.active {
+  background: var(--card-bg);
+  font-weight: 700;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
+}
+
+.sort-select {
+  height: 34px;
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-color);
+  background: var(--input-bg);
+  color: var(--text-color);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 12px;
+  padding: 64px 24px;
+  color: var(--subtitle-color);
+}
+
+.empty-icon {
+  font-size: 32px;
+  opacity: 0.5;
+}
+
+.empty-state h2 {
+  margin: 0;
+  font-size: 18px;
+  color: var(--text-color);
+}
+
+.empty-state p {
+  margin: 0;
+  font-size: 14px;
+  max-width: 380px;
+  line-height: 1.5;
+}
+
+.empty-action {
+  margin-top: 6px;
+  height: 36px;
+  padding: 0 16px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-color);
+  background: var(--card-bg);
+  color: var(--text-color);
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+  transition: all 0.2s ease;
+}
+
+.empty-action:hover {
+  border-color: rgba(0, 0, 0, 0.18);
+  transform: translateY(-1px);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.06);
 }
 
 .status-text {
@@ -653,6 +675,7 @@ onMounted(() => {
 
 .status-text.error {
   color: #ff6b6b;
+  padding: 12px 0 20px;
 }
 
 .status-text.notice {
@@ -664,6 +687,21 @@ onMounted(() => {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
   gap: 20px;
+}
+
+@media (max-width: 560px) {
+  .toolbar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .search-box {
+    max-width: none;
+  }
+
+  .toolbar-right {
+    justify-content: space-between;
+  }
 }
 
 @media (max-width: 480px) {
@@ -700,9 +738,12 @@ onMounted(() => {
     background 0.2s ease;
   box-shadow: var(--shadow-card);
   min-height: 120px;
+  overflow: hidden;
+}
+
+.repo-card.fly-in {
   opacity: 0;
   animation: flyIn 0.4s ease-out forwards;
-  overflow: hidden;
 }
 
 .repo-card::before {

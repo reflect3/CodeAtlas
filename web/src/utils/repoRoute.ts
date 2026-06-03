@@ -80,6 +80,23 @@ export const findRepoRouteSectionIndex = <T extends RepoRouteSectionIdentity>(
   return sections.findIndex((section) => section.id === resolved.repoId && matchesPlatform(section))
 }
 
+export const findRepoRouteSectionIndexByIdentity = <T extends RepoRouteSectionIdentity>(
+  sections: readonly T[],
+  identity: RepoRouteSectionIdentity
+) =>
+  findRepoRouteSectionIndex(
+    sections,
+    {
+      repoId: identity.id,
+      owner: identity.owner,
+      repo: identity.repo,
+    },
+    {
+      platform: identity.platform,
+      allowLegacyIdFallback: false,
+    }
+  )
+
 export const buildRepoDetailLocation = ({
   owner,
   repo,

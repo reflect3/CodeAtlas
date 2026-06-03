@@ -1,23 +1,23 @@
 <template>
-  <div class="large-chat">
-    <div class="conversation-toolbar">
-      <div class="conversation-tabs" aria-label="Chat conversations">
+  <div class="large-chat" :class="{ 'history-collapsed': historyCollapsed }">
+    <aside class="conversation-sidebar" aria-label="Chat conversations">
+      <div class="conversation-sidebar-header">
+        <div class="conversation-sidebar-title">
+          <i class="fas fa-comments"></i>
+          <span>History</span>
+        </div>
         <button
-          v-for="conversation in sortedConversations"
-          :key="conversation.id"
           type="button"
-          class="conversation-tab"
-          :class="{ active: conversation.id === activeConversationId }"
-          :title="conversation.title"
-          @click="switchConversation(conversation.id)"
+          class="conversation-icon-btn"
+          title="Collapse history"
+          aria-label="Collapse history"
+          :aria-expanded="!historyCollapsed"
+          @click="historyCollapsed = true"
         >
-          <i class="fas fa-comment-alt"></i>
-          <span>{{ conversation.title }}</span>
+          <i class="fas fa-chevron-left"></i>
         </button>
       </div>
-      <div class="conversation-current" :title="activeConversation.title">
-        {{ activeConversation.title }}
-      </div>
+
       <button
         type="button"
         class="conversation-new"
@@ -25,98 +25,164 @@
         @click="createNewConversation"
       >
         <i class="fas fa-plus"></i>
+        <span>New chat</span>
+      </button>
+
+      <div class="conversation-tabs" aria-label="Chat conversations">
+        <div
+          v-for="conversation in sortedConversations"
+          :key="conversation.id"
+          class="conversation-tab-row"
+          :class="{ active: conversation.id === activeConversationId }"
+        >
+          <button
+            type="button"
+            class="conversation-tab"
+            :title="conversation.title"
+            @click="switchConversation(conversation.id)"
+          >
+            <i class="fas fa-comment-alt"></i>
+            <span>{{ conversation.title }}</span>
+          </button>
+          <button
+            type="button"
+            class="conversation-delete-btn"
+            title="Delete conversation"
+            aria-label="Delete conversation"
+            @click.stop="deleteConversationById(conversation.id)"
+          >
+            <i class="fas fa-trash"></i>
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <div class="conversation-rail" aria-label="Collapsed chat history">
+      <button
+        type="button"
+        class="conversation-rail-btn"
+        title="Expand history"
+        aria-label="Expand history"
+        :aria-expanded="!historyCollapsed"
+        @click="historyCollapsed = false"
+      >
+        <i class="fas fa-chevron-right"></i>
+      </button>
+      <button
+        type="button"
+        class="conversation-rail-btn"
+        title="New conversation"
+        aria-label="New conversation"
+        @click="createNewConversation"
+      >
+        <i class="fas fa-plus"></i>
       </button>
     </div>
 
-    <div class="chat-container">
-      <div class="messages" ref="messagesEl">
-        <div
-          v-for="m in messages"
-          :key="m.id"
-          :class="['message-row', m.role === 'user' ? 'user' : 'assistant']"
-        >
-          <template v-if="m.role === 'assistant' && isActiveStreamingAssistant(m)">
-            <div class="progress-row">
-              <div class="spinner" aria-hidden="true"></div>
-              <div class="node-text">{{ currentNode ?? 'Initializing' }}</div>
-            </div>
-          </template>
+    <section class="chat-main">
+      <div class="conversation-toolbar">
+        <div class="conversation-current" :title="activeConversation.title">
+          <i class="fas fa-comment-alt"></i>
+          <span>{{ activeConversation.title }}</span>
+        </div>
+      </div>
 
-          <div class="bubble">
+      <div class="chat-container">
+        <div class="messages" ref="messagesEl">
+          <div
+            v-for="m in messages"
+            :key="m.id"
+            :class="['message-row', m.role === 'user' ? 'user' : 'assistant']"
+          >
+            <template v-if="m.role === 'assistant' && isActiveStreamingAssistant(m)">
+              <div class="progress-row">
+                <div class="spinner" aria-hidden="true"></div>
+                <div class="node-text">{{ currentNode ?? 'Initializing' }}</div>
+              </div>
+            </template>
+
+            <details
+              v-if="m.role === 'assistant' && m.thinking && m.thinking.trim()"
+              class="thinking-section"
+            >
+              <summary class="thinking-title">
+                <i class="fas fa-brain"></i>
+                <span>Thinking</span>
+              </summary>
+              <div class="thinking-text">{{ m.thinking }}</div>
+            </details>
+
+            <div class="bubble">
+              <div
+                v-if="m.role === 'assistant'"
+                class="bubble-text"
+                v-html="renderAssistantText(m)"
+                @click="handleAssistantTextClick($event, m)"
+              ></div>
+              <div v-else class="bubble-text">{{ m.text }}</div>
+            </div>
+
+            <details
+              v-if="
+                m.role === 'assistant' &&
+                displayReferences(m).length > 0 &&
+                !isActiveStreamingAssistant(m)
+              "
+              class="sources-section"
+            >
+              <summary class="sources-title">
+                <i class="fas fa-book-open"></i>
+                <span>References</span>
+              </summary>
+              <ul class="sources-list">
+                <li
+                  v-for="(src, i) in displayReferences(m)"
+                  :key="sourceKey(src, i)"
+                  :id="referenceElementId(m.id, src.id || `S${i + 1}`)"
+                  class="source-item"
+                  :class="{ 'code-source-item': isCodeDisplayReference(src) }"
+                  role="button"
+                  tabindex="0"
+                  @click="handleDisplayReferenceClick(src)"
+                  @keydown.enter.prevent="handleDisplayReferenceClick(src)"
+                  @keydown.space.prevent="handleDisplayReferenceClick(src)"
+                >
+                  <i :class="isCodeDisplayReference(src) ? 'fas fa-code' : 'fas fa-file-alt'"></i>
+                  <span class="source-id" v-if="src.id">{{ src.id }}</span>
+                  <span class="source-path">{{ formatSourcePath(src) }}</span>
+                </li>
+              </ul>
+            </details>
+
             <div
-              v-if="m.role === 'assistant'"
-              class="bubble-text"
-              v-html="!m.text || !m.text.trim() ? 'Loading...' : md.render(m.text)"
-            ></div>
-            <div v-else class="bubble-text">{{ m.text }}</div>
-          </div>
-
-          <details
-            v-if="m.role === 'assistant' && m.thinking && m.thinking.trim()"
-            class="thinking-section"
-          >
-            <summary class="thinking-title">
-              <i class="fas fa-brain"></i>
-              <span>Thinking</span>
-            </summary>
-            <div class="thinking-text">{{ m.thinking }}</div>
-          </details>
-
-          <div
-            v-if="
-              m.role === 'assistant' &&
-              displayReferences(m).length > 0 &&
-              !isActiveStreamingAssistant(m)
-            "
-            class="sources-section"
-          >
-            <div class="sources-title">
-              <i class="fas fa-book-open"></i>
-              <span>References</span>
+              v-if="
+                m.role === 'assistant' &&
+                activeConversation.canRetry &&
+                m.id === lastAssistantMessageId &&
+                !isStreaming
+              "
+              class="retry-row"
+            >
+              <button class="retry-btn" type="button" @click="retryStream" title="Retry">
+                <i class="fas fa-redo"></i>
+              </button>
+              <span class="retry-text">Retry</span>
             </div>
-            <ul class="sources-list">
-              <li
-                v-for="(src, i) in displayReferences(m)"
-                :key="sourceKey(src, i)"
-                class="source-item"
-                @click="handleReferenceClick(src)"
-              >
-                <i class="fas fa-file-alt"></i>
-                <span class="source-id" v-if="src.id">{{ src.id }}</span>
-                <span class="source-path">{{ formatSourcePath(src) }}</span>
-              </li>
-            </ul>
-          </div>
-
-          <div
-            v-if="
-              m.role === 'assistant' &&
-              activeConversation.canRetry &&
-              m.id === lastAssistantMessageId &&
-              !isStreaming
-            "
-            class="retry-row"
-          >
-            <button class="retry-btn" type="button" @click="retryStream" title="Retry">
-              <i class="fas fa-redo"></i>
-            </button>
-            <span class="retry-text">Retry</span>
           </div>
         </div>
       </div>
-    </div>
+    </section>
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import MarkdownIt from 'markdown-it'
-import hljs from 'highlight.js'
 import {
   askRagStream,
   type BaseResponse,
   type RagAskResponseData,
   type RagChatMessage,
+  type RagCodeReference,
   type RagDocMode,
   type RagMode,
   type RagSource,
@@ -131,6 +197,7 @@ import {
   createDefaultChatState,
   createPersistScheduler,
   createChatId,
+  deleteConversation,
   getActiveConversation,
   markAssistantAborted,
   markAssistantComplete,
@@ -140,31 +207,30 @@ import {
   sortConversationsForDisplay,
   startRetryTurn,
   startUserTurn,
+  toStoredRagCodeReferences,
   toStoredRagSources,
   touchConversation,
   updateAssistantMessage,
   type ChatConversation,
   type ChatMessage,
   type ChatState,
+  type StoredRagCodeReference,
   type StoredRagSource,
 } from '../utils/chatConversations'
+import { buildCodeReferenceUrl } from '../utils/codeReferences'
+import { md } from '../utils/markdown'
 
 const WELCOME_TEXT = 'Hello, is there anything I can help with? '
 const PERSIST_THROTTLE_MS = 250
 
-const md: MarkdownIt = new MarkdownIt({
-  html: false,
-  highlight: function (str, lang) {
-    if (lang && hljs.getLanguage(lang)) {
-      try {
-        return hljs.highlight(str, { language: lang }).value
-      } catch (__) {
-        return md.utils.escapeHtml(str)
-      }
-    }
-    return md.utils.escapeHtml(str)
-  },
-})
+type WikiDisplayReference = RagSource & { referenceType: 'wiki' }
+type CodeDisplayReference = RagCodeReference & {
+  referenceType: 'code'
+  title: string
+  url: string
+  doc_mode: RagDocMode
+}
+type DisplayReference = WikiDisplayReference | CodeDisplayReference
 
 const props = withDefaults(
   defineProps<{
@@ -180,7 +246,6 @@ const props = withDefaults(
 
 const emit = defineEmits<{
   (e: 'send', text: string): void
-  (e: 'new-repo'): void
   (e: 'streaming', v: boolean): void
   (e: 'open-reference', reference: RagSource): void
 }>()
@@ -193,6 +258,7 @@ const storageAdapter = {
 const chatState = ref<ChatState>(createDefaultChatState({ welcomeText: WELCOME_TEXT }))
 const messagesEl = ref<HTMLElement | null>(null)
 const currentNode = ref<string | null>(null)
+const historyCollapsed = ref(false)
 const activeStreamRunId = ref<string | null>(null)
 const activeAssistantMessageId = ref<string | null>(null)
 const activeStreamingConversationId = ref<string | null>(null)
@@ -343,6 +409,18 @@ const createNewConversation = () => {
   void scrollToBottom()
 }
 
+const deleteConversationById = (conversationId: string) => {
+  if (conversationId === activeStreamingConversationId.value) {
+    abortActiveStream(false)
+  }
+  persistScheduler.cancel()
+  chatState.value = deleteConversation(chatState.value, conversationId, {
+    welcomeText: WELCOME_TEXT,
+  })
+  persistNow(storageKey.value)
+  void scrollToBottom()
+}
+
 onMounted(() => {
   restoreCurrentProjectState()
 })
@@ -359,14 +437,103 @@ onUnmounted(() => {
   persistNow(storageKey.value)
 })
 
-const toRagSources = (sources: StoredRagSource[] | undefined): RagSource[] =>
+const toRagSources = (sources: StoredRagSource[] | undefined): WikiDisplayReference[] =>
   (sources || []).map((source) => ({
     id: source.id || '',
     title: source.title || '',
     path: source.path || '',
     url: source.url || '',
     doc_mode: source.doc_mode || props.docMode,
+    referenceType: 'wiki',
   }))
+
+const toRagCodeReferences = (
+  references: StoredRagCodeReference[] | undefined
+): CodeDisplayReference[] =>
+  (references || [])
+    .map((reference, index): CodeDisplayReference | null => {
+      const path = reference.path?.trim()
+      const startLine = Number(reference.start_line)
+      const endLine = Number(reference.end_line)
+      if (!path || !Number.isFinite(startLine) || !Number.isFinite(endLine)) return null
+      if (startLine <= 0 || endLine <= 0) return null
+
+      return {
+        id: reference.id || `C${index + 1}`,
+        path,
+        start_line: startLine,
+        end_line: endLine,
+        symbol: reference.symbol || '',
+        kind: reference.kind || '',
+        branch: reference.branch || '',
+        source_branch: reference.source_branch || '',
+        commit: reference.commit || '',
+        title: path,
+        url: '',
+        doc_mode: props.docMode,
+        referenceType: 'code',
+      }
+    })
+    .filter((reference): reference is CodeDisplayReference => Boolean(reference))
+
+const normalizeReferenceId = (id: string) => id.trim().toUpperCase()
+
+const escapeAttribute = (value: string) =>
+  value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;')
+
+const citationTokenPattern =
+  /(?:【\s*((?:[sScC]\d+\s*(?:[,，]\s*)?)*)\s*】|\[\s*((?:[sScC]\d+\s*(?:[,，]\s*)?)*)\s*\])/g
+const citationIdPattern = /[sScC]\d+/g
+
+const parseCitationIds = (token: string): string[] => {
+  const ids = new Set<string>()
+  for (const match of token.matchAll(citationIdPattern)) {
+    ids.add(normalizeReferenceId(match[0]))
+  }
+  return [...ids]
+}
+
+const buildCitationLink = (messageId: string, referenceId: string) => {
+  const safeId = escapeAttribute(referenceId)
+  const href = `#${referenceElementId(messageId, referenceId)}`
+  return `<a class="citation-link" href="${escapeAttribute(href)}" data-reference-id="${safeId}" title="Open ${safeId}">${safeId}</a>`
+}
+
+const knownReferenceIds = (message: ChatMessage) =>
+  new Set(displayReferences(message).map((reference) => normalizeReferenceId(reference.id || '')))
+
+const appendCitationsToHtmlBlock = (messageId: string, knownIds: Set<string>, content: string) => {
+  const referenceIds: string[] = []
+  const contentWithoutInlineCitations = content.replace(citationTokenPattern, (token: string) => {
+    const ids = parseCitationIds(token).filter((id) => knownIds.has(id))
+    if (ids.length === 0) return token
+    for (const id of ids) {
+      if (!referenceIds.includes(id)) referenceIds.push(id)
+    }
+    return ''
+  })
+
+  if (referenceIds.length === 0) return content
+
+  const citations = referenceIds.map((id) => buildCitationLink(messageId, id)).join('')
+  return `${contentWithoutInlineCitations.trimEnd()} <span class="citation-cluster">${citations}</span>`
+}
+
+const appendParagraphCitations = (html: string, message: ChatMessage) => {
+  const knownIds = knownReferenceIds(message)
+  return html
+    .replace(/<p>([\s\S]*?)<\/p>/g, (_paragraph, content: string) => {
+      return `<p>${appendCitationsToHtmlBlock(message.id, knownIds, content)}</p>`
+    })
+    .replace(/<li>([\s\S]*?)<\/li>/g, (_item, content: string) => {
+      return `<li>${appendCitationsToHtmlBlock(message.id, knownIds, content)}</li>`
+    })
+}
+
+const renderAssistantText = (message: ChatMessage): string => {
+  if (!message.text || !message.text.trim()) return 'Loading...'
+  return appendParagraphCitations(md.render(message.text), message)
+}
 
 const updateCapturedConversation = (
   capturedConversationId: string,
@@ -408,6 +575,7 @@ const extractStreamPayload = (event: BaseResponse<RagAskResponseData>) => {
   let thinkingDelta: string | null = null
   let sources: string[] | null = null
   let references: StoredRagSource[] | null = null
+  let codeReferences: StoredRagCodeReference[] | null = null
   let errorMessage: string | null = null
 
   if (d && typeof d === 'object') {
@@ -432,6 +600,9 @@ const extractStreamPayload = (event: BaseResponse<RagAskResponseData>) => {
     if ('references' in obj && Array.isArray(obj.references)) {
       references = toStoredRagSources(obj.references)
     }
+    if ('code_references' in obj && Array.isArray(obj.code_references)) {
+      codeReferences = toStoredRagCodeReferences(obj.code_references)
+    }
     if ('error' in obj && obj.error && typeof obj.error === 'object') {
       const error = obj.error as Record<string, unknown>
       errorMessage = String(error.message || error.code || '')
@@ -447,7 +618,17 @@ const extractStreamPayload = (event: BaseResponse<RagAskResponseData>) => {
     answer = String(d || '')
   }
 
-  return { node, delta, thinking, thinkingDelta, sources, references, errorMessage, answer }
+  return {
+    node,
+    delta,
+    thinking,
+    thinkingDelta,
+    sources,
+    references,
+    codeReferences,
+    errorMessage,
+    answer,
+  }
 }
 
 const streamRagAnswer = async (
@@ -514,6 +695,7 @@ const streamRagAnswer = async (
             thinkingDelta,
             sources,
             references,
+            codeReferences,
             errorMessage,
             answer,
           } = extractStreamPayload(event)
@@ -540,6 +722,7 @@ const streamRagAnswer = async (
                 appendThinking: Boolean(thinkingDelta),
                 sources: sources || undefined,
                 references: references || undefined,
+                codeReferences: codeReferences || undefined,
                 touchUpdatedAt: false,
               })
             )
@@ -559,6 +742,7 @@ const streamRagAnswer = async (
                 thinking: thinking && thinking.trim() ? thinking : undefined,
                 sources: sources || undefined,
                 references: references || undefined,
+                codeReferences: codeReferences || undefined,
                 touchUpdatedAt: false,
               })
             )
@@ -567,12 +751,17 @@ const streamRagAnswer = async (
               snapshotWithTouchedConversation(capturedConversationId)
             )
             void scrollToBottom()
-          } else if ((sources && sources.length > 0) || (references && references.length > 0)) {
+          } else if (
+            (sources && sources.length > 0) ||
+            (references && references.length > 0) ||
+            (codeReferences && codeReferences.length > 0)
+          ) {
             updateCapturedConversation(capturedConversationId, (conversation) =>
               updateAssistantMessage(conversation, {
                 assistantMessageId: capturedAssistantMessageId,
                 sources: sources || undefined,
                 references: references || undefined,
+                codeReferences: codeReferences || undefined,
                 touchUpdatedAt: false,
               })
             )
@@ -712,18 +901,35 @@ const retryStream = () => {
   startStreamForConversation(question, conversationBeforeRetry, assistantMessageId, true)
 }
 
-const displayReferences = (message: ChatMessage): RagSource[] => {
-  if (message.references && message.references.length > 0) return toRagSources(message.references)
-  return (message.sources || []).map((src, index) => ({
-    id: `S${index + 1}`,
-    title: formatSourcePath(src),
-    path: src,
-    url: '',
-    doc_mode: props.docMode,
-  }))
+const displayReferences = (message: ChatMessage): DisplayReference[] => {
+  const wikiReferences =
+    message.references && message.references.length > 0
+      ? toRagSources(message.references)
+      : (message.sources || []).map(
+          (src, index): WikiDisplayReference => ({
+            id: `S${index + 1}`,
+            title: formatSourcePath(src),
+            path: src,
+            url: '',
+            doc_mode: props.docMode,
+            referenceType: 'wiki',
+          })
+        )
+
+  return [...wikiReferences, ...toRagCodeReferences(message.codeReferences)]
 }
 
-const formatSourcePath = (src: RagSource | string): string => {
+const isCodeDisplayReference = (reference: DisplayReference): reference is CodeDisplayReference =>
+  reference.referenceType === 'code'
+
+const formatSourcePath = (src: DisplayReference | string): string => {
+  if (typeof src !== 'string' && isCodeDisplayReference(src)) {
+    const lineRange =
+      src.start_line === src.end_line ? `${src.start_line}` : `${src.start_line}-${src.end_line}`
+    const symbol = src.symbol ? ` ${src.symbol}` : ''
+    return `${src.path}:${lineRange}${symbol}`
+  }
+
   const path = typeof src === 'string' ? src : src.title || src.path || src.url
   if (!path) return 'Unknown source'
   const parts = path.split(/[/\\]/)
@@ -731,7 +937,49 @@ const formatSourcePath = (src: RagSource | string): string => {
   return filename.replace(/\.md$/i, '')
 }
 
-const sourceKey = (src: RagSource, index: number) => src.id || src.path || src.url || String(index)
+const sourceKey = (src: DisplayReference, index: number) =>
+  src.id || src.path || ('url' in src ? src.url : '') || String(index)
+
+const referenceElementId = (messageId: string, referenceId: string) =>
+  `reference-${messageId}-${normalizeReferenceId(referenceId).toLowerCase()}`
+
+const findDisplayReference = (
+  message: ChatMessage,
+  referenceId: string
+): DisplayReference | null => {
+  const target = normalizeReferenceId(referenceId)
+  return (
+    displayReferences(message).find(
+      (reference) => normalizeReferenceId(reference.id || '') === target
+    ) ?? null
+  )
+}
+
+const handleAssistantTextClick = (event: MouseEvent, message: ChatMessage) => {
+  const target = event.target instanceof Element ? event.target.closest('.citation-link') : null
+  if (!(target instanceof HTMLElement)) return
+
+  event.preventDefault()
+  const referenceId = target.dataset.referenceId
+  if (!referenceId) return
+
+  const reference = findDisplayReference(message, referenceId)
+  if (!reference) return
+  handleDisplayReferenceClick(reference)
+}
+
+const handleDisplayReferenceClick = (reference: DisplayReference) => {
+  if (isCodeDisplayReference(reference)) {
+    const url = buildCodeReferenceUrl(reference, {
+      owner: props.owner,
+      repo: props.repo,
+      platform: props.platform,
+    })
+    if (url) window.open(url, '_blank', 'noopener')
+    return
+  }
+  handleReferenceClick(reference)
+}
 
 const handleReferenceClick = (reference: RagSource) => {
   emit('open-reference', reference)
@@ -743,82 +991,75 @@ defineExpose({ receiveMessage, abortStream })
 <style scoped>
 .large-chat {
   position: relative;
-  width: 80vw;
-  max-width: 1200px;
-  margin: 0 auto;
-  height: calc(100vh - 120px);
+  width: 100%;
+  max-width: none;
+  margin: 0;
+  height: 100%;
   display: flex;
-  flex-direction: column;
+  align-items: stretch;
   z-index: 1100;
   padding-bottom: 96px;
+  min-width: 0;
 }
 
-.conversation-toolbar {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto 36px;
+.conversation-sidebar {
+  width: 240px;
+  flex: 0 0 240px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 12px 18px;
+  border-right: 1px solid var(--border-color);
+  background: color-mix(in srgb, var(--card-bg) 88%, transparent);
+  transition:
+    width 0.2s ease,
+    flex-basis 0.2s ease,
+    opacity 0.16s ease;
+}
+
+.history-collapsed .conversation-sidebar {
+  width: 0;
+  flex-basis: 0;
+  opacity: 0;
+  overflow: hidden;
+  padding-left: 0;
+  padding-right: 0;
+  border-right: 0;
+  pointer-events: none;
+}
+
+.conversation-sidebar-header {
+  display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 10px 24px 6px;
-  flex: 0 0 auto;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 32px;
 }
 
-.conversation-tabs {
+.conversation-sidebar-title,
+.conversation-current {
   display: flex;
   align-items: center;
   gap: 8px;
   min-width: 0;
-  overflow-x: auto;
-  scrollbar-width: none;
 }
 
-.conversation-tabs::-webkit-scrollbar {
-  display: none;
-}
-
-.conversation-tab {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  max-width: 180px;
-  height: 32px;
-  padding: 0 10px;
-  border: 1px solid var(--border-color);
-  border-radius: 8px;
-  background: var(--card-bg);
-  color: var(--secondary-text);
-  cursor: pointer;
-  flex: 0 0 auto;
-  transition:
-    background 0.15s ease,
-    color 0.15s ease,
-    border-color 0.15s ease;
-}
-
-.conversation-tab.active {
-  background: var(--hover-bg);
+.conversation-sidebar-title {
   color: var(--text-color);
-  border-color: var(--subtitle-color);
-}
-
-.conversation-tab span,
-.conversation-current {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.conversation-tab i {
-  font-size: 12px;
-  flex: 0 0 auto;
-}
-
-.conversation-current {
-  max-width: 220px;
-  color: var(--secondary-text);
   font-size: 13px;
+  font-weight: 600;
 }
 
-.conversation-new {
+.conversation-sidebar-title i,
+.conversation-current i {
+  flex: 0 0 auto;
+  font-size: 13px;
+  color: var(--subtitle-color);
+}
+
+.conversation-icon-btn,
+.conversation-rail-btn {
   width: 32px;
   height: 32px;
   border-radius: 8px;
@@ -829,13 +1070,167 @@ defineExpose({ receiveMessage, abortStream })
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex: 0 0 auto;
+  transition:
+    background 0.15s ease,
+    color 0.15s ease,
+    border-color 0.15s ease;
+}
+
+.conversation-rail {
+  width: 44px;
+  flex: 0 0 44px;
+  display: none;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 14px 6px;
+  border-right: 1px solid var(--border-color);
+  background: color-mix(in srgb, var(--card-bg) 88%, transparent);
+}
+
+.history-collapsed .conversation-rail {
+  display: flex;
+}
+
+.conversation-tabs {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+
+.conversation-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.conversation-tab-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+  min-height: 34px;
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  background: var(--card-bg);
+  color: var(--secondary-text);
+  transition:
+    background 0.15s ease,
+    color 0.15s ease,
+    border-color 0.15s ease;
+}
+
+.conversation-tab-row.active {
+  background: var(--hover-bg);
+  color: var(--text-color);
+  border-color: var(--subtitle-color);
+}
+
+.conversation-tab {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 32px;
+  padding: 0 0 0 10px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  text-align: left;
+}
+
+.conversation-tab span,
+.conversation-current span,
+.conversation-new span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.conversation-tab i {
+  font-size: 12px;
+  flex: 0 0 auto;
+}
+
+.conversation-delete-btn {
+  width: 30px;
+  height: 30px;
+  margin-right: 2px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--secondary-text);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  opacity: 0.7;
+  transition:
+    background 0.15s ease,
+    color 0.15s ease,
+    opacity 0.15s ease;
+}
+
+.conversation-delete-btn:hover,
+.conversation-delete-btn:focus-visible {
+  background: color-mix(in srgb, var(--danger-color, #dc2626) 12%, transparent);
+  color: var(--danger-color, #dc2626);
+  opacity: 1;
+}
+
+.chat-main {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+}
+
+.conversation-toolbar {
+  display: flex;
+  align-items: center;
+  min-height: 48px;
+  padding: 10px 24px 6px;
+  flex: 0 0 auto;
+}
+
+.conversation-current {
+  color: var(--secondary-text);
+  font-size: 13px;
+  max-width: 100%;
+}
+
+.conversation-new {
+  width: 100%;
+  min-height: 34px;
+  border-radius: 8px;
+  border: 1px solid var(--border-color);
+  background: var(--card-bg);
+  color: var(--secondary-text);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  padding: 0 10px;
   transition:
     background 0.15s ease,
     color 0.15s ease;
 }
 
 .conversation-new:hover,
-.conversation-tab:hover {
+.conversation-tab-row:hover,
+.conversation-icon-btn:hover,
+.conversation-rail-btn:hover {
   background: var(--hover-bg);
   color: var(--text-color);
 }
@@ -1021,6 +1416,43 @@ defineExpose({ receiveMessage, abortStream })
   text-decoration: underline;
 }
 
+.bubble-text :deep(.citation-cluster) {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 4px;
+  vertical-align: baseline;
+}
+
+.bubble-text :deep(.citation-link) {
+  display: inline-flex;
+  align-items: center;
+  min-height: 18px;
+  padding: 0 5px;
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+  background: var(--hover-bg);
+  color: var(--link-color, #0969da);
+  font-family:
+    ui-monospace,
+    SFMono-Regular,
+    SF Mono,
+    Menlo,
+    Consolas,
+    Liberation Mono,
+    monospace !important;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.2;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.bubble-text :deep(.citation-link:hover) {
+  background: var(--subcard-bg);
+  text-decoration: none;
+}
+
 .progress-row {
   display: flex;
   align-items: center;
@@ -1087,7 +1519,7 @@ defineExpose({ receiveMessage, abortStream })
 }
 
 .thinking-section {
-  margin-top: 8px;
+  margin: 0;
   padding: 10px 14px;
   background: var(--hover-bg, rgba(0, 0, 0, 0.03));
   border-radius: 8px;
@@ -1152,7 +1584,27 @@ defineExpose({ receiveMessage, abortStream })
   font-size: 13px;
   font-weight: 600;
   color: var(--subtitle-color, #666);
+  cursor: pointer;
+  list-style: none;
+}
+
+.sources-title::-webkit-details-marker {
+  display: none;
+}
+
+.sources-title::after {
+  content: '+';
+  margin-left: auto;
+  font-size: 14px;
+  line-height: 1;
+}
+
+.sources-section[open] .sources-title {
   margin-bottom: 8px;
+}
+
+.sources-section[open] .sources-title::after {
+  content: '-';
 }
 
 .sources-title i {
@@ -1178,6 +1630,7 @@ defineExpose({ receiveMessage, abortStream })
   padding: 4px 8px;
   background: var(--card-bg, #fff);
   border-radius: 6px;
+  cursor: pointer;
   transition: background 0.15s ease;
 }
 
@@ -1207,18 +1660,40 @@ defineExpose({ receiveMessage, abortStream })
 @media (max-width: 720px) {
   .large-chat {
     width: 100vw;
+    max-width: 100vw;
+  }
+
+  .conversation-sidebar {
+    width: min(220px, 58vw);
+    flex-basis: min(220px, 58vw);
+    padding-left: 10px;
+    padding-right: 10px;
+  }
+
+  .conversation-rail {
+    width: 42px;
+    flex-basis: 42px;
+    padding-left: 5px;
+    padding-right: 5px;
   }
 
   .conversation-toolbar {
-    grid-template-columns: minmax(0, 1fr) 36px;
+    min-height: 44px;
+    padding: 8px 14px 4px;
   }
 
-  .conversation-current {
-    display: none;
+  .conversation-tab-row {
+    min-height: 36px;
   }
 
-  .conversation-tab {
-    max-width: 140px;
+  .messages {
+    padding: 16px 14px;
+  }
+
+  .bubble,
+  .thinking-section,
+  .sources-section {
+    max-width: 92%;
   }
 }
 </style>

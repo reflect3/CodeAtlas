@@ -189,6 +189,18 @@ export interface RagSource {
   doc_mode: RagDocMode
 }
 
+export interface RagCodeReference {
+  id: string
+  path: string
+  start_line: number
+  end_line: number
+  symbol: string
+  kind: string
+  branch?: string
+  source_branch?: string
+  commit?: string
+}
+
 export interface RagErrorData {
   code: string
   message: string
@@ -215,6 +227,7 @@ export interface RagAskResponseData {
   node?: string // Current node name, e.g. "Intent" / "Rewrite" / "Retrieve" / "Judge" / "Generate"
   sources?: string[] // Referenced document sources used for the answer
   references?: RagSource[] // Structured referenced wiki sources used for the answer
+  code_references?: RagCodeReference[] // Structured source-code locations used for the answer
   error?: RagErrorData
 }
 
@@ -432,104 +445,6 @@ export const streamGenerationTaskEvents = async (
   } finally {
     reader.releaseLock()
   }
-}
-
-export const generateDocStream = async (
-  data: GenerateRequest,
-  onMessage: (event: BaseResponse<unknown>) => void | Promise<void>,
-  options: { signal?: AbortSignal } = {}
-): Promise<BaseResponse<unknown> | undefined> => {
-  const baseURL = instance.defaults.baseURL || ''
-  const response = await fetch(`${baseURL}/agents/generate-stream`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Accept: 'text/event-stream',
-    },
-    body: JSON.stringify(data),
-    signal: options.signal,
-  })
-
-  if (!response.ok) {
-    throw new Error(`Stream request failed with status ${response.status}`)
-  }
-
-  const contentType = response.headers.get('content-type') || ''
-  let lastEvent: BaseResponse<unknown> | undefined
-
-  if (contentType.includes('application/json')) {
-    lastEvent = (await response.json()) as BaseResponse<unknown>
-    await onMessage(lastEvent)
-    return lastEvent
-  }
-
-  const reader = response.body?.getReader()
-  if (!reader) {
-    return undefined
-  }
-
-  const decoder = new TextDecoder('utf-8')
-  let buffer = ''
-
-  try {
-    while (true) {
-      const { value, done } = await reader.read()
-      if (done) break
-      buffer += decoder.decode(value, { stream: true })
-
-      let boundary = buffer.indexOf('\n\n')
-      while (boundary !== -1) {
-        const rawEvent = buffer.slice(0, boundary).trim()
-        buffer = buffer.slice(boundary + 2)
-
-        if (rawEvent.startsWith('data:')) {
-          const payload = rawEvent.replace(/^data:\s*/, '')
-          if (payload) {
-            try {
-              const parsed = JSON.parse(payload) as BaseResponse<unknown>
-              lastEvent = parsed
-              await onMessage(parsed)
-            } catch (err) {
-              console.error('Failed to parse stream payload:', err)
-            }
-          }
-        }
-
-        boundary = buffer.indexOf('\n\n')
-      }
-    }
-
-    buffer += decoder.decode()
-
-    const remaining = buffer.trim()
-    if (remaining.startsWith('data:')) {
-      const payload = remaining.replace(/^data:\s*/, '')
-      if (payload) {
-        try {
-          const parsed = JSON.parse(payload) as BaseResponse<unknown>
-          lastEvent = parsed
-          await onMessage(parsed)
-        } catch (err) {
-          console.error('Failed to parse trailing stream payload:', err)
-        }
-      }
-    }
-  } catch (err) {
-    if (options.signal?.aborted) {
-      const abortError = err as { name?: string }
-      if (err instanceof DOMException && err.name === 'AbortError') {
-        return lastEvent
-      }
-      if (abortError?.name === 'AbortError') {
-        return lastEvent
-      }
-    }
-    throw err
-  } finally {
-    reader.releaseLock()
-  }
-
-  return lastEvent
 }
 
 // RAG API call functions
