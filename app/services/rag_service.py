@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import threading
+import time
 import uuid
 from dataclasses import dataclass
 from typing import Callable, Iterable, List, Optional, Sequence
@@ -18,6 +20,9 @@ from app.models.rag import (
 )
 from app.services.agent_service import AgentService
 from config import CONFIG
+
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -184,6 +189,15 @@ class RAGService:
             for key in stale_keys:
                 self._agents.pop(key, None)
                 self._locks.pop(key, None)
+        if stale_keys:
+            logger.info(
+                "RAG 缓存清理：platform=%s owner=%s repo=%s doc_mode=%s stale_keys=%s",
+                platform,
+                owner,
+                repo,
+                doc_mode,
+                len(stale_keys),
+            )
 
     def _assert_published_wiki_path(self, wiki_path: str, doc_mode: str) -> str:
         mode_root = os.path.abspath(
@@ -315,10 +329,21 @@ class RAGService:
         return None
 
     def _prepare_repo(self, request: RAGQueryRequest) -> RAGPreparedRepo:
+        started_at = time.monotonic()
         platform = str(request.platform or AgentService.DEFAULT_PLATFORM).lower()
         doc_mode = self._as_value(request.doc_mode)
         rag_mode = self._as_value(request.mode)
         embedding_model = CONFIG.EMBEDDING_MODEL
+        context = {
+            "platform": platform,
+            "owner": request.owner,
+            "repo": request.repo,
+            "doc_mode": doc_mode,
+            "rag_mode": rag_mode,
+            "question_len": len(request.question or ""),
+            "history_count": len(request.history or []),
+        }
+        logger.info("RAG 仓库准备开始：%s", context)
 
         try:
             wiki_info = self.agent_service.get_wiki_info(
@@ -328,9 +353,11 @@ class RAGService:
                 platform=platform,
             )
         except ValueError as exc:
+            logger.warning("RAG 仓库参数校验失败：context=%s", context)
             raise self._business_error("VALIDATION_ERROR") from exc
         if not wiki_info:
             self._evict_repo_cache(platform, request.owner, request.repo, doc_mode)
+            logger.warning("RAG wiki 不存在：context=%s", context)
             raise self._business_error("WIKI_NOT_FOUND")
 
         repo_artifact_dir = self._assert_published_wiki_path(
@@ -344,7 +371,16 @@ class RAGService:
             index_fingerprint = RAGAgent.effective_wiki_fingerprint(wiki_fingerprint)
         except RAGBusinessError:
             self._evict_repo_cache(platform, request.owner, request.repo, doc_mode)
+            logger.warning("RAG wiki 为空或不可用：context=%s", context)
             raise
+        logger.info(
+            "RAG wiki 指纹完成：context=%s repo_artifact_dir=%s wiki_files=%s source_files=%s fingerprint=%s",
+            context,
+            repo_artifact_dir,
+            len(wiki_info.files or []),
+            len(source_files),
+            index_fingerprint[:12],
+        )
 
         cache_key = (
             platform,
@@ -374,6 +410,12 @@ class RAGService:
             cached = self._agents.get(cache_key)
             if cached is not None:
                 agent = cached
+                logger.info(
+                    "RAG agent 缓存命中：context=%s repo_artifact_dir=%s fingerprint=%s",
+                    context,
+                    repo_artifact_dir,
+                    index_fingerprint[:12],
+                )
             else:
                 lock = self._locks.setdefault(cache_key, threading.Lock())
                 agent = None
@@ -383,6 +425,13 @@ class RAGService:
                 with self._cache_guard:
                     cached = self._agents.get(cache_key)
                 if cached is None:
+                    init_started_at = time.monotonic()
+                    logger.info(
+                        "RAG agent 缓存未命中，开始初始化索引：context=%s repo_artifact_dir=%s fingerprint=%s",
+                        context,
+                        repo_artifact_dir,
+                        index_fingerprint[:12],
+                    )
                     try:
                         cached = self._build_agent(
                             rag_mode, self.agent_service.wiki_root
@@ -399,9 +448,27 @@ class RAGService:
                     except RAGBusinessError:
                         raise
                     except Exception as exc:
+                        logger.exception(
+                            "RAG 索引初始化失败：context=%s repo_artifact_dir=%s duration_ms=%s",
+                            context,
+                            repo_artifact_dir,
+                            int((time.monotonic() - init_started_at) * 1000),
+                        )
                         raise self._business_error("INDEX_UNAVAILABLE") from exc
                     with self._cache_guard:
                         self._agents[cache_key] = cached
+                    logger.info(
+                        "RAG 索引初始化完成：context=%s repo_artifact_dir=%s duration_ms=%s",
+                        context,
+                        repo_artifact_dir,
+                        int((time.monotonic() - init_started_at) * 1000),
+                    )
+                else:
+                    logger.info(
+                        "RAG agent 等待后命中缓存：context=%s repo_artifact_dir=%s",
+                        context,
+                        repo_artifact_dir,
+                    )
                 agent = cached
 
         source_candidate_cache_key: SourceCandidateCacheKey = ("", "", "")
@@ -422,6 +489,16 @@ class RAGService:
             )
 
         thread_id = self._build_thread_id(platform, doc_mode, repo_artifact_dir)
+        logger.info(
+            "RAG 仓库准备完成：context=%s repo_artifact_dir=%s source_repo_exists=%s branch=%s commit=%s thread_id=%s duration_ms=%s",
+            context,
+            repo_artifact_dir,
+            bool(source_repo_path),
+            source_repo_branch,
+            source_repo_commit[:12] if source_repo_commit else "",
+            thread_id,
+            int((time.monotonic() - started_at) * 1000),
+        )
         return RAGPreparedRepo(
             agent=agent,
             repo_artifact_dir=repo_artifact_dir,
@@ -435,9 +512,10 @@ class RAGService:
         )
 
     def ask(self, request: RAGQueryRequest) -> RAGAnswerData:
+        started_at = time.monotonic()
         prepared = self._prepare_repo(request)
         try:
-            return prepared.agent.ask(
+            result = prepared.agent.ask(
                 request.question,
                 prepared.repo_name,
                 prepared.repo_artifact_dir,
@@ -448,17 +526,45 @@ class RAGService:
                 history_messages=prepared.history_messages,
                 thread_id=prepared.thread_id,
             )
+            logger.info(
+                "RAG service ask 完成：repo=%s repo_artifact_dir=%s thread_id=%s answer_len=%s sources=%s references=%s duration_ms=%s",
+                prepared.repo_name,
+                prepared.repo_artifact_dir,
+                prepared.thread_id,
+                len(result.answer or ""),
+                len(result.sources or []),
+                len(result.references or []),
+                int((time.monotonic() - started_at) * 1000),
+            )
+            return result
         except RAGBusinessError:
             raise
         except RAGAgentError as exc:
+            logger.warning(
+                "RAG agent 业务错误：repo=%s repo_artifact_dir=%s thread_id=%s code=%s duration_ms=%s",
+                prepared.repo_name,
+                prepared.repo_artifact_dir,
+                prepared.thread_id,
+                exc.code,
+                int((time.monotonic() - started_at) * 1000),
+            )
             raise self._map_agent_error(exc) from exc
         except Exception as exc:
+            logger.exception(
+                "RAG service ask 异常：repo=%s repo_artifact_dir=%s thread_id=%s duration_ms=%s",
+                prepared.repo_name,
+                prepared.repo_artifact_dir,
+                prepared.thread_id,
+                int((time.monotonic() - started_at) * 1000),
+            )
             raise self._business_error("RAG_FAILED") from exc
 
     def stream(self, request: RAGQueryRequest) -> Iterable[RAGStreamStepData]:
+        started_at = time.monotonic()
         prepared = self._prepare_repo(request)
+        emitted = 0
         try:
-            yield from prepared.agent.stream(
+            for item in prepared.agent.stream(
                 request.question,
                 prepared.repo_name,
                 prepared.repo_artifact_dir,
@@ -468,10 +574,37 @@ class RAGService:
                 source_repo_commit=prepared.source_repo_commit,
                 history_messages=prepared.history_messages,
                 thread_id=prepared.thread_id,
+            ):
+                emitted += 1
+                yield item
+            logger.info(
+                "RAG service stream 完成：repo=%s repo_artifact_dir=%s thread_id=%s emitted=%s duration_ms=%s",
+                prepared.repo_name,
+                prepared.repo_artifact_dir,
+                prepared.thread_id,
+                emitted,
+                int((time.monotonic() - started_at) * 1000),
             )
         except RAGBusinessError:
             raise
         except RAGAgentError as exc:
+            logger.warning(
+                "RAG stream agent 业务错误：repo=%s repo_artifact_dir=%s thread_id=%s code=%s emitted=%s duration_ms=%s",
+                prepared.repo_name,
+                prepared.repo_artifact_dir,
+                prepared.thread_id,
+                exc.code,
+                emitted,
+                int((time.monotonic() - started_at) * 1000),
+            )
             raise self._map_agent_error(exc) from exc
         except Exception as exc:
+            logger.exception(
+                "RAG service stream 异常：repo=%s repo_artifact_dir=%s thread_id=%s emitted=%s duration_ms=%s",
+                prepared.repo_name,
+                prepared.repo_artifact_dir,
+                prepared.thread_id,
+                emitted,
+                int((time.monotonic() - started_at) * 1000),
+            )
             raise self._business_error("RAG_FAILED") from exc

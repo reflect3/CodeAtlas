@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -41,6 +42,9 @@ from app.models.generation_tasks import (
     TaskStatus,
 )
 from app.services.agent_service import AgentService
+
+
+logger = logging.getLogger(__name__)
 
 
 class TaskServiceError(Exception):
@@ -105,6 +109,34 @@ def duration_ms(started_at: Optional[str], finished_at: Optional[str]) -> Option
     if not start or not finish:
         return None
     return max(0, int((finish - start).total_seconds() * 1000))
+
+
+def elapsed_ms(started_at: float) -> int:
+    return max(0, int((time.monotonic() - started_at) * 1000))
+
+
+def enum_value(value: Any) -> str:
+    return str(value.value if hasattr(value, "value") else value)
+
+
+def short_sha(value: Any) -> Optional[str]:
+    if isinstance(value, str) and value:
+        return value[:12]
+    return None
+
+
+def short_log_text(value: Any, *, limit: int = 300) -> str:
+    text = redact_text(str(value))
+    if len(text) <= limit:
+        return text
+    return f"{text[:limit]}..."
+
+
+def path_log_label(value: Any) -> str:
+    text = str(value or "")
+    if not text:
+        return ""
+    return os.path.basename(os.path.abspath(text)) or os.path.basename(text)
 
 
 def redact_text(value: str) -> str:
@@ -206,6 +238,15 @@ class GenerationTaskService:
         os.makedirs(self.wiki_root, exist_ok=True)
         os.makedirs(os.path.dirname(self.persistence_path), exist_ok=True)
         self._load_persisted_tasks()
+        logger.info(
+            "生成任务服务初始化：wiki_root=%s tasks_root=%s max_concurrent_tasks=%s queue_size=%s history_limit=%s event_limit=%s",
+            path_log_label(self.wiki_root),
+            path_log_label(self.tasks_root),
+            self.max_concurrent_tasks,
+            self.queue_size,
+            self.history_limit,
+            self.event_limit,
+        )
 
     def create_task(
         self,
@@ -231,17 +272,43 @@ class GenerationTaskService:
             retry_of_task_id=retry_of_task_id,
         )
         normalized = request_snapshot.normalized_request
+        logger.info(
+            "收到生成任务创建请求：task_id=%s source=%s platform=%s owner=%s repo=%s doc_mode=%s quality_mode=%s analysis_scope=%s update_strategy=%s need_update=%s retry_of=%s",
+            task_id,
+            enum_value(source),
+            normalized.platform,
+            normalized.owner,
+            normalized.repo,
+            normalized.doc_mode,
+            normalized.quality_mode,
+            normalized.analysis_scope,
+            normalized.update_strategy,
+            normalized.need_update,
+            retry_of_task_id,
+        )
 
         with self._lock:
             existing = self._active_task_response_or_raise_locked(
                 request_snapshot, source
             )
             if existing:
+                logger.info(
+                    "生成任务命中已有活动任务：task_id=%s existing_task_id=%s artifact_key=%s",
+                    task_id,
+                    existing.existing_task_id or existing.task_id,
+                    request_snapshot.artifact_key,
+                )
                 return existing
 
         if self._should_check_final_cache(normalized):
             cache_hit = self._check_final_cache(request_snapshot)
             if cache_hit:
+                logger.info(
+                    "生成任务命中最终缓存：task_id=%s artifact_key=%s total_files=%s",
+                    task_id,
+                    request_snapshot.artifact_key,
+                    cache_hit.total_files,
+                )
                 record = self._new_record(
                     task_id,
                     request_snapshot,
@@ -256,6 +323,12 @@ class GenerationTaskService:
                         request_snapshot, source
                     )
                     if existing:
+                        logger.info(
+                            "缓存响应前发现已有活动任务：task_id=%s existing_task_id=%s artifact_key=%s",
+                            task_id,
+                            existing.existing_task_id or existing.task_id,
+                            request_snapshot.artifact_key,
+                        )
                         return existing
                     self._store_record_locked(record)
                     self._append_event_locked(
@@ -288,6 +361,15 @@ class GenerationTaskService:
                 running_count >= self.max_concurrent_tasks
                 and queued_count >= self.queue_size
             ):
+                logger.warning(
+                    "生成任务队列已满：task_id=%s artifact_key=%s running_count=%s queued_count=%s max_concurrent_tasks=%s queue_size=%s",
+                    task_id,
+                    request_snapshot.artifact_key,
+                    running_count,
+                    queued_count,
+                    self.max_concurrent_tasks,
+                    self.queue_size,
+                )
                 raise TaskServiceError(
                     "TASK_QUEUE_FULL",
                     "Generation task queue is full.",
@@ -302,6 +384,15 @@ class GenerationTaskService:
                 running_count + queued_count
                 >= self.max_concurrent_tasks + self.queue_size
             ):
+                logger.warning(
+                    "生成任务容量已达上限：task_id=%s artifact_key=%s running_count=%s queued_count=%s max_concurrent_tasks=%s queue_size=%s",
+                    task_id,
+                    request_snapshot.artifact_key,
+                    running_count,
+                    queued_count,
+                    self.max_concurrent_tasks,
+                    self.queue_size,
+                )
                 raise TaskServiceError(
                     "TASK_QUEUE_FULL",
                     "Generation task queue is full.",
@@ -344,6 +435,14 @@ class GenerationTaskService:
             )
             self._flush_locked(force=True)
             self._schedule_next_locked()
+            logger.info(
+                "生成任务已入队：task_id=%s artifact_key=%s queue_position=%s running_count=%s queued_count=%s",
+                task_id,
+                request_snapshot.artifact_key,
+                self._queue_positions_locked().get(task_id),
+                self._count_status_locked(TaskStatus.RUNNING),
+                self._count_status_locked(TaskStatus.QUEUED),
+            )
             return CreateGenerationTaskResponse(
                 task_id=task_id,
                 task=self._summary(record),
@@ -373,6 +472,12 @@ class GenerationTaskService:
                 existing_task_id=existing_owner,
             )
 
+        logger.warning(
+            "生成任务冲突：artifact_key=%s existing_task_id=%s source=%s",
+            request_snapshot.artifact_key,
+            existing_owner,
+            enum_value(source),
+        )
         raise TaskServiceError(
             "TASK_CONFLICT",
             "A generation task for this repository and documentation mode is already active.",
@@ -391,6 +496,14 @@ class GenerationTaskService:
             operation_id=operation_id,
         )
         normalized = request_snapshot.normalized_request
+        started_at = time.monotonic()
+        logger.info(
+            "同步文档生成开始：operation_id=%s artifact_key=%s update_strategy=%s need_update=%s",
+            operation_id,
+            request_snapshot.artifact_key,
+            normalized.update_strategy,
+            normalized.need_update,
+        )
 
         with self._lock:
             existing_owner = self._active_artifacts.get(request_snapshot.artifact_key)
@@ -408,6 +521,13 @@ class GenerationTaskService:
             if self._should_check_final_cache(normalized):
                 cache_hit = self._check_final_cache(request_snapshot)
                 if cache_hit:
+                    logger.info(
+                        "同步文档生成命中缓存：operation_id=%s artifact_key=%s total_files=%s duration_ms=%s",
+                        operation_id,
+                        request_snapshot.artifact_key,
+                        cache_hit.total_files,
+                        elapsed_ms(started_at),
+                    )
                     return cache_hit
 
             staging_path = self._staging_path(request_snapshot)
@@ -429,10 +549,31 @@ class GenerationTaskService:
                     wiki_path_override=staging_path,
                 )
             self._write_change_documents_if_needed(request_snapshot, staging_path)
-            return self._publish(request_snapshot, None)
+            result = self._publish(request_snapshot, None)
+            logger.info(
+                "同步文档生成完成：operation_id=%s artifact_key=%s total_files=%s duration_ms=%s",
+                operation_id,
+                request_snapshot.artifact_key,
+                result.total_files,
+                elapsed_ms(started_at),
+            )
+            return result
         except TaskServiceError:
+            logger.warning(
+                "同步文档生成业务失败：operation_id=%s artifact_key=%s duration_ms=%s",
+                operation_id,
+                request_snapshot.artifact_key,
+                elapsed_ms(started_at),
+                exc_info=True,
+            )
             raise
         except Exception as exc:
+            logger.exception(
+                "同步文档生成异常：operation_id=%s artifact_key=%s duration_ms=%s",
+                operation_id,
+                request_snapshot.artifact_key,
+                elapsed_ms(started_at),
+            )
             raise TaskServiceError(
                 "TASK_EXECUTION_FAILED",
                 f"Documentation generation failed: {type(exc).__name__}: {exc}",
@@ -542,6 +683,7 @@ class GenerationTaskService:
         with self._lock:
             record = self._tasks.get(task_id)
             if not record:
+                logger.warning("取消生成任务失败，任务不存在：task_id=%s", task_id)
                 raise TaskServiceError(
                     "TASK_NOT_FOUND",
                     "Generation task was not found.",
@@ -550,6 +692,7 @@ class GenerationTaskService:
                 )
             status = record.runtime_snapshot.status
             if status == TaskStatus.QUEUED:
+                logger.info("取消排队中的生成任务：task_id=%s", task_id)
                 positions_before = self._queue_positions_locked()
                 self._pending_queue = deque(
                     queued_id
@@ -589,7 +732,9 @@ class GenerationTaskService:
                 return self._detail(record), 200
             if status == TaskStatus.RUNNING:
                 if record.runtime_snapshot.cancel_requested:
+                    logger.info("生成任务已处于取消请求状态：task_id=%s", task_id)
                     return self._detail(record), 202
+                logger.info("请求取消运行中的生成任务：task_id=%s", task_id)
                 record.runtime_snapshot.cancel_requested = True
                 self._touch_locked(record)
                 self._append_event_locked(
@@ -605,7 +750,13 @@ class GenerationTaskService:
                 self._flush_locked(force=True)
                 return self._detail(record), 202
             if status == TaskStatus.CANCELED:
+                logger.info("取消生成任务幂等返回：task_id=%s", task_id)
                 return self._detail(record), 200
+            logger.warning(
+                "取消生成任务失败，任务已结束：task_id=%s status=%s",
+                task_id,
+                status.value,
+            )
             raise TaskServiceError(
                 "TASK_ALREADY_TERMINAL",
                 "Generation task is already terminal.",
@@ -901,10 +1052,13 @@ class GenerationTaskService:
     def shutdown(self) -> None:
         with self._lock:
             self._shutdown_started = True
+            queued_to_fail = 0
+            running_to_cancel = 0
             for task_id in list(self._pending_queue):
                 record = self._tasks.get(task_id)
                 if not record or record.runtime_snapshot.status != TaskStatus.QUEUED:
                     continue
+                queued_to_fail += 1
                 record.runtime_snapshot.error = TaskError(
                     code="SERVER_SHUTTING_DOWN",
                     message="Server is shutting down.",
@@ -922,17 +1076,35 @@ class GenerationTaskService:
             self._pending_queue.clear()
             for record in self._tasks.values():
                 if record.runtime_snapshot.status == TaskStatus.RUNNING:
+                    running_to_cancel += 1
                     record.runtime_snapshot.cancel_requested = True
                     self._touch_locked(record)
             self._flush_locked(force=True)
+        logger.info(
+            "生成任务服务关闭：queued_failed=%s running_cancel_requested=%s",
+            queued_to_fail,
+            running_to_cancel,
+        )
         self._executor.shutdown(wait=False, cancel_futures=False)
 
     def _run_task(self, task_id: str) -> None:
         record: Optional[GenerationTaskRecord] = None
+        task_started_at = time.monotonic()
+        request_snapshot: Optional[GenerationRequestSnapshot] = None
         try:
             with self._lock:
                 record = self._tasks[task_id]
+            request_snapshot = record.request_snapshot
+            normalized = request_snapshot.normalized_request
+            logger.info(
+                "生成任务开始执行：task_id=%s artifact_key=%s update_strategy=%s doc_mode=%s",
+                task_id,
+                request_snapshot.artifact_key,
+                normalized.update_strategy,
+                normalized.doc_mode,
+            )
             self._ensure_not_canceled(record)
+            stage_started_at = time.monotonic()
             self._update_progress(
                 record,
                 stage=TaskStage.CHECKING_CACHE,
@@ -941,16 +1113,21 @@ class GenerationTaskService:
             )
             self._ensure_not_canceled(record)
 
-            request_snapshot = record.request_snapshot
             staging_path = self._staging_path(request_snapshot)
             if os.path.exists(staging_path):
                 shutil.rmtree(staging_path)
             os.makedirs(staging_path, exist_ok=True)
+            logger.info(
+                "生成任务缓存检查完成：task_id=%s duration_ms=%s staging_path=%s",
+                task_id,
+                elapsed_ms(stage_started_at),
+                path_log_label(staging_path),
+            )
 
-            normalized = request_snapshot.normalized_request
             request = self._to_generate_request(normalized)
             mode = AgentMode(normalized.doc_mode)
 
+            stage_started_at = time.monotonic()
             self._update_progress(
                 record,
                 stage=TaskStage.PREPROCESS_REPO,
@@ -963,7 +1140,14 @@ class GenerationTaskService:
                 request_snapshot,
                 staging_path,
             )
+            logger.info(
+                "生成任务仓库预处理完成：task_id=%s duration_ms=%s update_strategy=%s",
+                task_id,
+                elapsed_ms(stage_started_at),
+                request.update_strategy,
+            )
 
+            stage_started_at = time.monotonic()
             self._update_progress(
                 record,
                 stage=TaskStage.GENERATE_DOCUMENTATION,
@@ -976,6 +1160,13 @@ class GenerationTaskService:
                 mapped_stage = self._map_agent_stage(payload.get("stage"))
                 progress = payload.get("progress")
                 message = payload.get("message") or f"Processing {mapped_stage.value}."
+                logger.debug(
+                    "生成任务收到 agent 进度：task_id=%s stage=%s progress=%s message=%s",
+                    task_id,
+                    mapped_stage.value,
+                    progress,
+                    short_log_text(message),
+                )
                 self._update_progress(
                     record,
                     stage=mapped_stage,
@@ -985,12 +1176,25 @@ class GenerationTaskService:
 
             wiki_info: Optional[GenerateResponseData] = None
             if self._should_run_agent_generation(normalized):
+                logger.info(
+                    "生成任务开始调用 agent：task_id=%s mode=%s max_workers=%s",
+                    task_id,
+                    mode.value,
+                    normalized.agent_max_workers,
+                )
                 wiki_info = self.agent_service.generate_documentation(
                     mode,
                     request,
                     progress_callback=callback,
                     wiki_path_override=staging_path,
                     url_base=f"/api/v1/agents/tasks/{task_id}/partial-wiki/files",
+                )
+            else:
+                logger.info(
+                    "生成任务跳过 agent 生成：task_id=%s update_strategy=%s doc_mode=%s",
+                    task_id,
+                    normalized.update_strategy,
+                    normalized.doc_mode,
                 )
             self._write_change_documents_if_needed(request_snapshot, staging_path)
             wiki_info = (
@@ -1016,8 +1220,15 @@ class GenerationTaskService:
                 record.runtime_snapshot.wiki_info = wiki_info
                 self._touch_locked(record)
                 self._flush_locked(force=True)
+            logger.info(
+                "生成任务文档生成阶段完成：task_id=%s total_files=%s duration_ms=%s",
+                task_id,
+                wiki_info.total_files,
+                elapsed_ms(stage_started_at),
+            )
 
             self._ensure_not_canceled(record)
+            stage_started_at = time.monotonic()
             self._update_progress(
                 record,
                 stage=TaskStage.PUBLISHING,
@@ -1025,6 +1236,12 @@ class GenerationTaskService:
                 message="Publishing documentation.",
             )
             final_info = self._publish(request_snapshot, record)
+            logger.info(
+                "生成任务发布阶段完成：task_id=%s total_files=%s duration_ms=%s",
+                task_id,
+                final_info.total_files,
+                elapsed_ms(stage_started_at),
+            )
             with self._lock:
                 record.runtime_snapshot.wiki_info = final_info
                 self._transition_locked(
@@ -1045,7 +1262,19 @@ class GenerationTaskService:
                 )
                 self._release_active_locked(record)
                 self._flush_locked(force=True)
+            logger.info(
+                "生成任务执行成功：task_id=%s artifact_key=%s total_files=%s duration_ms=%s",
+                task_id,
+                request_snapshot.artifact_key,
+                final_info.total_files,
+                elapsed_ms(task_started_at),
+            )
         except TaskCanceled:
+            logger.info(
+                "生成任务被取消：task_id=%s duration_ms=%s",
+                task_id,
+                elapsed_ms(task_started_at),
+            )
             if record:
                 with self._lock:
                     record.runtime_snapshot.error = TaskError(
@@ -1072,6 +1301,13 @@ class GenerationTaskService:
                     self._release_active_locked(record)
                     self._flush_locked(force=True)
         except TaskServiceError as exc:
+            logger.warning(
+                "生成任务业务失败：task_id=%s error_code=%s retryable=%s duration_ms=%s",
+                task_id,
+                exc.error.code,
+                exc.error.retryable,
+                elapsed_ms(task_started_at),
+            )
             if record:
                 with self._lock:
                     record.runtime_snapshot.error = exc.error
@@ -1086,6 +1322,11 @@ class GenerationTaskService:
                     self._release_active_locked(record)
                     self._flush_locked(force=True)
         except Exception as exc:
+            logger.exception(
+                "生成任务执行异常：task_id=%s duration_ms=%s",
+                task_id,
+                elapsed_ms(task_started_at),
+            )
             if record:
                 error = TaskError(
                     code="TASK_EXECUTION_FAILED",
@@ -1111,6 +1352,11 @@ class GenerationTaskService:
             with self._lock:
                 self._futures.pop(task_id, None)
                 self._schedule_next_locked()
+            logger.debug(
+                "生成任务执行清理完成：task_id=%s duration_ms=%s",
+                task_id,
+                elapsed_ms(task_started_at),
+            )
 
     def _publish(
         self,
@@ -1119,11 +1365,20 @@ class GenerationTaskService:
     ) -> GenerateResponseData:
         lock = self._get_fs_lock(request_snapshot.artifact_key)
         with lock:
+            started_at = time.monotonic()
             staging_path = self._staging_path(request_snapshot)
             final_path = self._final_path(request_snapshot)
             backup_path = self._backup_path(request_snapshot)
             moved_final_to_backup = False
             moved_staging_to_final = False
+            task_id = record.task_id if record else request_snapshot.operation_id
+            logger.info(
+                "发布 wiki 开始：task_id=%s artifact_key=%s staging_exists=%s final_exists=%s",
+                task_id,
+                request_snapshot.artifact_key,
+                os.path.isdir(staging_path),
+                os.path.exists(final_path),
+            )
 
             try:
                 self._validate_staging_complete(staging_path)
@@ -1146,6 +1401,11 @@ class GenerationTaskService:
                 if os.path.exists(final_path):
                     os.replace(final_path, backup_path)
                     moved_final_to_backup = True
+                    logger.info(
+                        "发布 wiki 已备份旧版本：task_id=%s artifact_key=%s",
+                        task_id,
+                        request_snapshot.artifact_key,
+                    )
                 if record:
                     self._ensure_not_canceled(record)
                 os.replace(staging_path, final_path)
@@ -1175,7 +1435,7 @@ class GenerationTaskService:
 
                 normalized = request_snapshot.normalized_request
                 wiki_url = self._wiki_url(request_snapshot)
-                return self.agent_service.get_wiki_info(
+                final_info = self.agent_service.get_wiki_info(
                     normalized.owner,
                     normalized.repo,
                     AgentMode(normalized.doc_mode),
@@ -1189,7 +1449,24 @@ class GenerationTaskService:
                     files=[],
                     total_files=0,
                 )
+                logger.info(
+                    "发布 wiki 成功：task_id=%s artifact_key=%s total_files=%s duration_ms=%s",
+                    task_id,
+                    request_snapshot.artifact_key,
+                    final_info.total_files,
+                    elapsed_ms(started_at),
+                )
+                return final_info
             except TaskServiceError:
+                logger.warning(
+                    "发布 wiki 业务失败，准备回滚：task_id=%s artifact_key=%s moved_staging_to_final=%s moved_final_to_backup=%s duration_ms=%s",
+                    task_id,
+                    request_snapshot.artifact_key,
+                    moved_staging_to_final,
+                    moved_final_to_backup,
+                    elapsed_ms(started_at),
+                    exc_info=True,
+                )
                 self._rollback_publish(
                     staging_path,
                     final_path,
@@ -1199,6 +1476,14 @@ class GenerationTaskService:
                 )
                 raise
             except Exception as exc:
+                logger.exception(
+                    "发布 wiki 异常，准备回滚：task_id=%s artifact_key=%s moved_staging_to_final=%s moved_final_to_backup=%s duration_ms=%s",
+                    task_id,
+                    request_snapshot.artifact_key,
+                    moved_staging_to_final,
+                    moved_final_to_backup,
+                    elapsed_ms(started_at),
+                )
                 try:
                     self._rollback_publish(
                         staging_path,
@@ -1208,6 +1493,12 @@ class GenerationTaskService:
                         moved_final_to_backup,
                     )
                 except Exception as rollback_exc:
+                    logger.exception(
+                        "发布 wiki 回滚失败：task_id=%s artifact_key=%s error=%s",
+                        task_id,
+                        request_snapshot.artifact_key,
+                        short_log_text(rollback_exc),
+                    )
                     raise TaskServiceError(
                         "TASK_PUBLISH_ROLLBACK_FAILED",
                         f"Publish failed and rollback failed: {rollback_exc}",
@@ -1325,21 +1616,60 @@ class GenerationTaskService:
     ) -> GenerateRequest:
         normalized = request_snapshot.normalized_request
         request = self._to_generate_request(normalized)
+        logger.info(
+            "准备生成请求：artifact_key=%s update_strategy=%s doc_mode=%s",
+            request_snapshot.artifact_key,
+            normalized.update_strategy,
+            normalized.doc_mode,
+        )
         if (
             normalized.update_strategy == "incremental"
             and normalized.doc_mode == AgentMode.MOE.value
         ):
             snapshot = self._build_change_snapshot(request_snapshot)
+            logger.info(
+                "MOE 增量快照完成：artifact_key=%s can_diff=%s fallback_reason=%s baseline=%s head=%s changed_files=%s commits=%s",
+                request_snapshot.artifact_key,
+                snapshot.get("can_diff"),
+                snapshot.get("fallback_reason"),
+                short_sha(snapshot.get("baseline_sha")),
+                short_sha(snapshot.get("head_sha")),
+                len(snapshot.get("changed_files") or []),
+                len(snapshot.get("commits") or []),
+            )
             if self._moe_incremental_ready(request_snapshot, snapshot):
                 request._incremental_baseline_sha = snapshot.get("baseline_sha")
                 request._incremental_head_sha = snapshot.get("head_sha")
-                self._seed_staging_from_published_wiki(request_snapshot, staging_path)
+                seeded_path = self._seed_staging_from_published_wiki(
+                    request_snapshot, staging_path
+                )
+                logger.info(
+                    "MOE 增量准备就绪：artifact_key=%s baseline=%s head=%s seeded=%s",
+                    request_snapshot.artifact_key,
+                    short_sha(snapshot.get("baseline_sha")),
+                    short_sha(snapshot.get("head_sha")),
+                    bool(seeded_path),
+                )
             else:
                 request.update_strategy = "full"
+                logger.warning(
+                    "MOE 增量不可用，回退全量生成：artifact_key=%s fallback_reason=%s",
+                    request_snapshot.artifact_key,
+                    snapshot.get("fallback_reason")
+                    or "incremental_cache_missing_or_no_diff",
+                )
             return request
 
         if normalized.update_strategy in {"incremental", "analyze_changes"}:
-            self._seed_staging_from_published_wiki(request_snapshot, staging_path)
+            seeded_path = self._seed_staging_from_published_wiki(
+                request_snapshot, staging_path
+            )
+            logger.info(
+                "生成请求已尝试复用已发布 wiki：artifact_key=%s update_strategy=%s seeded=%s",
+                request_snapshot.artifact_key,
+                normalized.update_strategy,
+                bool(seeded_path),
+            )
         return request
 
     def _should_run_agent_generation(
@@ -1357,8 +1687,16 @@ class GenerationTaskService:
     ) -> Optional[str]:
         published_path = self._existing_cache_path(request_snapshot)
         if not published_path:
+            logger.info(
+                "没有可复用的已发布 wiki：artifact_key=%s",
+                request_snapshot.artifact_key,
+            )
             return None
         self.agent_service._copy_wiki_contents(published_path, staging_path)
+        logger.info(
+            "已复制已发布 wiki 到 staging：artifact_key=%s",
+            request_snapshot.artifact_key,
+        )
         return published_path
 
     def _moe_incremental_ready(
@@ -1456,8 +1794,23 @@ class GenerationTaskService:
                 repo_path, baseline_sha, head_sha
             )
             snapshot["can_diff"] = True
+            logger.info(
+                "Git 变更快照构建成功：artifact_key=%s baseline=%s head=%s changed_files=%s commits=%s",
+                request_snapshot.artifact_key,
+                short_sha(baseline_sha),
+                short_sha(head_sha),
+                len(snapshot["changed_files"]),
+                len(snapshot["commits"]),
+            )
         except Exception as exc:
             snapshot["fallback_reason"] = f"diff_failed: {exc}"
+            logger.warning(
+                "Git 变更快照构建失败：artifact_key=%s baseline=%s head=%s error=%s",
+                request_snapshot.artifact_key,
+                short_sha(baseline_sha),
+                short_sha(head_sha),
+                short_log_text(exc),
+            )
         return snapshot
 
     def _read_published_metadata(
@@ -1900,6 +2253,7 @@ class GenerationTaskService:
     def _schedule_next_locked(self) -> None:
         positions_before = self._queue_positions_locked()
         scheduled_any = False
+        scheduled_ids: List[str] = []
         while self._count_status_locked(TaskStatus.RUNNING) < self.max_concurrent_tasks:
             next_id: Optional[str] = None
             while self._pending_queue:
@@ -1930,12 +2284,19 @@ class GenerationTaskService:
             future = self._executor.submit(self._run_task, next_id)
             self._futures[next_id] = future
             scheduled_any = True
+            scheduled_ids.append(next_id)
         if scheduled_any:
             self._emit_queue_position_updates_locked(
                 positions_before,
                 "Queue position updated.",
             )
             self._flush_locked(force=True)
+            logger.info(
+                "生成任务调度完成：scheduled=%s running_count=%s queued_count=%s",
+                scheduled_ids,
+                self._count_status_locked(TaskStatus.RUNNING),
+                self._count_status_locked(TaskStatus.QUEUED),
+            )
 
     def _queue_positions_locked(self) -> Dict[str, int]:
         positions: Dict[str, int] = {}
@@ -2522,6 +2883,10 @@ class GenerationTaskService:
 
     def _load_persisted_tasks(self) -> None:
         if not os.path.exists(self.persistence_path):
+            logger.info(
+                "未发现生成任务持久化文件：path=%s",
+                path_log_label(self.persistence_path),
+            )
             return
         try:
             with open(self.persistence_path, "r", encoding="utf-8") as fh:
@@ -2539,16 +2904,28 @@ class GenerationTaskService:
                 os.path.dirname(self.persistence_path),
                 f"generation_tasks.corrupt.{timestamp}.json",
             )
+            logger.exception(
+                "生成任务持久化文件读取失败，准备移走损坏文件：path=%s corrupt_path=%s",
+                path_log_label(self.persistence_path),
+                path_log_label(corrupt_path),
+            )
             try:
                 os.replace(self.persistence_path, corrupt_path)
             except OSError:
+                logger.exception(
+                    "移走损坏的生成任务持久化文件失败：path=%s corrupt_path=%s",
+                    path_log_label(self.persistence_path),
+                    path_log_label(corrupt_path),
+                )
                 pass
             return
 
         now = utc_now()
+        restarted_failures = 0
         for record in records[-self.history_limit :]:
             status = record.runtime_snapshot.status
             if status in {TaskStatus.QUEUED, TaskStatus.RUNNING}:
+                restarted_failures += 1
                 record.runtime_snapshot.error = TaskError(
                     code="SERVER_RESTARTED",
                     message="Server restarted before this task completed.",
@@ -2571,6 +2948,12 @@ class GenerationTaskService:
             self._tasks[record.task_id] = record
             self._task_order.append(record.task_id)
         self._flush_locked(force=True)
+        logger.info(
+            "生成任务持久化文件加载完成：path=%s loaded=%s restarted_failures=%s",
+            path_log_label(self.persistence_path),
+            len(self._tasks),
+            restarted_failures,
+        )
 
     def _flush_locked(
         self, *, force: bool = False, raise_on_error: bool = False
@@ -2589,6 +2972,12 @@ class GenerationTaskService:
         try:
             self._write_json(self.persistence_path, payload)
         except Exception as exc:
+            logger.exception(
+                "生成任务持久化失败：path=%s tasks=%s raise_on_error=%s",
+                path_log_label(self.persistence_path),
+                len(self._tasks),
+                raise_on_error,
+            )
             # Persistence failures should be visible in task logs without crashing
             # active generation.
             for record in self._tasks.values():
@@ -2610,6 +2999,12 @@ class GenerationTaskService:
             return
         self._dirty_events = 0
         self._last_flush_at = now
+        logger.debug(
+            "生成任务持久化成功：path=%s tasks=%s force=%s",
+            path_log_label(self.persistence_path),
+            len(self._tasks),
+            force,
+        )
 
     def _trim_history_locked(self) -> None:
         while len(self._task_order) > self.history_limit:

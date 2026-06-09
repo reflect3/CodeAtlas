@@ -4,6 +4,7 @@ import requests
 import os
 import re
 import shutil
+import time
 from typing import Dict, List, Optional, Any
 from config import CONFIG
 
@@ -11,6 +12,10 @@ from config import CONFIG
 logger = logging.getLogger(__name__)
 _SAFE_REPO_PART = re.compile(r"^[A-Za-z0-9_.-]+$")
 _SUPPORTED_PLATFORMS = {"github", "gitee"}
+
+
+def _elapsed_ms(started_at: float) -> int:
+    return max(0, int((time.monotonic() - started_at) * 1000))
 
 
 def _validate_repo_part(value: str, field_name: str) -> None:
@@ -164,9 +169,17 @@ def clone_repo(
     """
     platform, owner, repo = _normalize_repo_ref(platform, owner, repo)
     url = _repo_url(platform, owner, repo)
+    started_at = time.monotonic()
 
     # Check if the repo has already been cloned
     if os.path.exists(dest):
+        logger.info(
+            "仓库已存在，跳过克隆：platform=%s owner=%s repo=%s dest=%s",
+            platform,
+            owner,
+            repo,
+            os.path.basename(os.path.abspath(dest)),
+        )
         return False
 
     depth = _get_int_setting("REPO_CLONE_DEPTH", 1) if depth is None else int(depth)
@@ -198,6 +211,16 @@ def clone_repo(
         max_size_mb=max_size_mb,
         timeout_seconds=timeout_seconds,
     )
+    logger.info(
+        "开始克隆仓库：platform=%s owner=%s repo=%s depth=%s timeout_seconds=%s max_size_mb=%s dest=%s",
+        platform,
+        owner,
+        repo,
+        depth,
+        timeout_seconds,
+        max_size_mb,
+        os.path.basename(os.path.abspath(dest)),
+    )
 
     # Clone the repository
     import subprocess
@@ -214,10 +237,51 @@ def clone_repo(
 
     try:
         subprocess.run(command, check=True, timeout=timeout_seconds)
-    except Exception:
+    except subprocess.TimeoutExpired:
+        logger.error(
+            "克隆仓库超时：platform=%s owner=%s repo=%s timeout_seconds=%s duration_ms=%s error_type=%s",
+            platform,
+            owner,
+            repo,
+            timeout_seconds,
+            _elapsed_ms(started_at),
+            subprocess.TimeoutExpired.__name__,
+        )
         if os.path.exists(dest):
             shutil.rmtree(dest, ignore_errors=True)
         raise
+    except subprocess.CalledProcessError as exc:
+        logger.error(
+            "克隆仓库失败：platform=%s owner=%s repo=%s returncode=%s duration_ms=%s error_type=%s",
+            platform,
+            owner,
+            repo,
+            exc.returncode,
+            _elapsed_ms(started_at),
+            type(exc).__name__,
+        )
+        if os.path.exists(dest):
+            shutil.rmtree(dest, ignore_errors=True)
+        raise
+    except Exception as exc:
+        logger.error(
+            "克隆仓库异常：platform=%s owner=%s repo=%s duration_ms=%s error_type=%s",
+            platform,
+            owner,
+            repo,
+            _elapsed_ms(started_at),
+            type(exc).__name__,
+        )
+        if os.path.exists(dest):
+            shutil.rmtree(dest, ignore_errors=True)
+        raise
+    logger.info(
+        "克隆仓库成功：platform=%s owner=%s repo=%s duration_ms=%s",
+        platform,
+        owner,
+        repo,
+        _elapsed_ms(started_at),
+    )
     return True
 
 
@@ -243,6 +307,7 @@ def pull_repo(
     import os
 
     platform, owner, repo = _normalize_repo_ref(platform, owner, repo)
+    started_at = time.monotonic()
 
     # Check if the repo has already been cloned
     if not os.path.exists(dest):
@@ -276,7 +341,45 @@ def pull_repo(
         dest,
         "pull",
     ]
-    subprocess.run(command, check=True, timeout=timeout_seconds)
+    logger.info(
+        "开始拉取仓库更新：platform=%s owner=%s repo=%s timeout_seconds=%s dest=%s",
+        platform,
+        owner,
+        repo,
+        timeout_seconds,
+        os.path.basename(os.path.abspath(dest)),
+    )
+    try:
+        subprocess.run(command, check=True, timeout=timeout_seconds)
+    except subprocess.TimeoutExpired:
+        logger.error(
+            "拉取仓库更新超时：platform=%s owner=%s repo=%s timeout_seconds=%s duration_ms=%s error_type=%s",
+            platform,
+            owner,
+            repo,
+            timeout_seconds,
+            _elapsed_ms(started_at),
+            subprocess.TimeoutExpired.__name__,
+        )
+        raise
+    except subprocess.CalledProcessError as exc:
+        logger.error(
+            "拉取仓库更新失败：platform=%s owner=%s repo=%s returncode=%s duration_ms=%s error_type=%s",
+            platform,
+            owner,
+            repo,
+            exc.returncode,
+            _elapsed_ms(started_at),
+            type(exc).__name__,
+        )
+        raise
+    logger.info(
+        "拉取仓库更新成功：platform=%s owner=%s repo=%s duration_ms=%s",
+        platform,
+        owner,
+        repo,
+        _elapsed_ms(started_at),
+    )
     return True
 
 

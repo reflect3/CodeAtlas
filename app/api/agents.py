@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import mimetypes
 import os
 import time
@@ -28,6 +29,40 @@ from app.services.generation_task_service import (
 )
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
+
+
+def _wrapper_log_context(wrapper: GenerateRequestWrapper) -> Dict[str, Any]:
+    request = wrapper.request
+    return {
+        "mode": (
+            wrapper.mode.value if hasattr(wrapper.mode, "value") else str(wrapper.mode)
+        ),
+        "platform": str(request.platform or ""),
+        "owner": request.owner,
+        "repo": request.repo,
+        "quality_mode": str(request.mode),
+        "branch_mode": (
+            request.branch_mode.value
+            if hasattr(request.branch_mode, "value")
+            else str(request.branch_mode)
+        ),
+        "update_strategy": str(getattr(request, "update_strategy", "auto")),
+        "need_update": bool(request.need_update),
+        "max_workers": int(request.max_workers),
+    }
+
+
+def _error_detail_keys(details: Any) -> list[str]:
+    if not isinstance(details, dict):
+        return []
+    return sorted(str(key) for key in details.keys())
+
+
+def _total_files_for_log(data: Any) -> Any:
+    if isinstance(data, dict):
+        return data.get("total_files")
+    return getattr(data, "total_files", None)
 
 
 def get_generation_task_service() -> GenerationTaskService:
@@ -41,6 +76,13 @@ def get_agent_service(
 
 
 def task_error_response(exc: TaskServiceError) -> JSONResponse:
+    logger.warning(
+        "生成任务 API 返回业务错误：code=%s http_status=%s retryable=%s detail_keys=%s",
+        exc.error.code,
+        exc.http_status,
+        exc.error.retryable,
+        _error_detail_keys(exc.error.details),
+    )
     payload = BaseResponse(
         message=exc.error.message,
         code=exc.http_status,
@@ -105,10 +147,19 @@ async def create_generation_task(
     wrapper: GenerateRequestWrapper = Body(...),
     task_service: GenerationTaskService = Depends(get_generation_task_service),
 ):
+    context = _wrapper_log_context(wrapper)
+    logger.info("创建生成任务 API 请求：%s", context)
     try:
         data = task_service.create_task(wrapper, source=TaskSource.TASK_API)
     except TaskServiceError as exc:
         return task_error_response(exc)
+    logger.info(
+        "创建生成任务 API 成功：context=%s task_id=%s cache_hit=%s existing_task_id=%s",
+        context,
+        data.task_id,
+        data.cache_hit,
+        data.existing_task_id,
+    )
     return BaseResponse(
         message="Generation task created.",
         code=200,
@@ -163,6 +214,12 @@ async def stream_generation_task_events(
         task_service.get_task(task_id)
     except TaskServiceError as exc:
         return task_error_response(exc)
+    logger.info(
+        "生成任务 SSE 连接建立：task_id=%s after_seq=%s last_event_id=%s",
+        task_id,
+        after_seq,
+        last_event_id,
+    )
 
     def resolved_after_seq() -> int:
         if after_seq is not None:
@@ -177,6 +234,8 @@ async def stream_generation_task_events(
     async def event_generator():
         last_seq = resolved_after_seq()
         last_ping = time.monotonic()
+        emitted = 0
+        started_at = time.monotonic()
         while True:
             try:
                 (
@@ -187,6 +246,13 @@ async def stream_generation_task_events(
                     latest_seq,
                 ) = task_service.get_events_since(task_id, last_seq)
             except TaskServiceError as exc:
+                logger.warning(
+                    "生成任务 SSE 获取事件失败：task_id=%s last_seq=%s error_code=%s emitted=%s",
+                    task_id,
+                    last_seq,
+                    exc.error.code,
+                    emitted,
+                )
                 yield sse_payload(
                     "task_error",
                     {"error": exc.error.model_dump(mode="json")},
@@ -194,6 +260,13 @@ async def stream_generation_task_events(
                 return
 
             if replay_gap:
+                logger.warning(
+                    "生成任务 SSE 发现 replay gap：task_id=%s last_seq=%s min_retained_seq=%s latest_seq=%s",
+                    task_id,
+                    last_seq,
+                    min_retained_seq,
+                    latest_seq,
+                )
                 yield sse_payload(
                     "task_snapshot",
                     {
@@ -206,6 +279,7 @@ async def stream_generation_task_events(
 
             for event in events:
                 last_seq = max(last_seq, event.seq)
+                emitted += 1
                 yield sse_payload(
                     event.event,
                     event.model_dump(mode="json"),
@@ -228,6 +302,14 @@ async def stream_generation_task_events(
                         },
                         event_id=snapshot.seq,
                     )
+                logger.info(
+                    "生成任务 SSE 连接结束：task_id=%s status=%s emitted=%s last_seq=%s duration_ms=%s",
+                    task_id,
+                    snapshot.status.value,
+                    emitted,
+                    last_seq,
+                    int((time.monotonic() - started_at) * 1000),
+                )
                 return
 
             if time.monotonic() - last_ping >= 15:
@@ -252,10 +334,17 @@ async def cancel_generation_task(
     task_id: str = Path(...),
     task_service: GenerationTaskService = Depends(get_generation_task_service),
 ):
+    logger.info("取消生成任务 API 请求：task_id=%s", task_id)
     try:
         data, status_code = task_service.cancel_task(task_id)
     except TaskServiceError as exc:
         return task_error_response(exc)
+    logger.info(
+        "取消生成任务 API 完成：task_id=%s status_code=%s task_status=%s",
+        task_id,
+        status_code,
+        data.runtime_snapshot.status.value,
+    )
     return JSONResponse(
         status_code=status_code,
         content=BaseResponse(
@@ -272,10 +361,17 @@ async def retry_generation_task(
     body: Optional[RetryGenerationTaskRequest] = Body(None),
     task_service: GenerationTaskService = Depends(get_generation_task_service),
 ):
+    logger.info("重试生成任务 API 请求：task_id=%s", task_id)
     try:
         data = task_service.retry_task(task_id, body)
     except TaskServiceError as exc:
         return task_error_response(exc)
+    logger.info(
+        "重试生成任务 API 成功：old_task_id=%s new_task_id=%s cache_hit=%s",
+        task_id,
+        data.task_id,
+        data.cache_hit,
+    )
     return BaseResponse(message="Generation task retried.", code=200, data=data)
 
 
@@ -312,10 +408,19 @@ async def generate_agent_documentation(
     wrapper: GenerateRequestWrapper = Body(...),
     task_service: GenerationTaskService = Depends(get_generation_task_service),
 ):
+    context = _wrapper_log_context(wrapper)
+    started_at = time.monotonic()
+    logger.info("同步生成 API 请求：%s", context)
     try:
         data = await run_in_threadpool(task_service.run_legacy_generate, wrapper)
     except TaskServiceError as exc:
         return task_error_response(exc)
+    logger.info(
+        "同步生成 API 成功：context=%s total_files=%s duration_ms=%s",
+        context,
+        _total_files_for_log(data),
+        int((time.monotonic() - started_at) * 1000),
+    )
     return BaseResponse(
         message="Agent documentation generated successfully.",
         code=200,
@@ -330,6 +435,8 @@ async def generate_agent_documentation_stream(
     wrapper: GenerateRequestWrapper = Body(...),
     task_service: GenerationTaskService = Depends(get_generation_task_service),
 ):
+    context = _wrapper_log_context(wrapper)
+    logger.info("兼容流式生成 API 请求：%s", context)
     try:
         created = task_service.create_task(
             wrapper, source=TaskSource.LEGACY_GENERATE_STREAM
@@ -338,6 +445,13 @@ async def generate_agent_documentation_stream(
         return task_error_response(exc)
 
     task_id = created.task_id
+    logger.info(
+        "兼容流式生成任务已创建：context=%s task_id=%s cache_hit=%s existing_task_id=%s",
+        context,
+        task_id,
+        created.cache_hit,
+        created.existing_task_id,
+    )
     if created.cache_hit:
         data = legacy_done_payload(
             {
@@ -357,6 +471,8 @@ async def generate_agent_documentation_stream(
 
     async def event_generator():
         last_seq = 0
+        emitted = 0
+        started_at = time.monotonic()
         while True:
             (
                 snapshot,
@@ -369,9 +485,17 @@ async def generate_agent_documentation_stream(
                 last_seq = max(last_seq, event.seq)
                 data = dict(event.data)
                 data["task_id"] = task_id
+                emitted += 1
 
                 if event.event == "task_done":
                     status = data.get("status")
+                    logger.info(
+                        "兼容流式生成任务结束：task_id=%s status=%s emitted=%s duration_ms=%s",
+                        task_id,
+                        status,
+                        emitted,
+                        int((time.monotonic() - started_at) * 1000),
+                    )
                     if status == TaskStatus.SUCCEEDED.value:
                         yield legacy_stream_response(
                             "Documentation generation completed successfully",
@@ -403,6 +527,13 @@ async def generate_agent_documentation_stream(
                 TaskStatus.FAILED,
                 TaskStatus.CANCELED,
             }:
+                logger.info(
+                    "兼容流式生成连接结束：task_id=%s status=%s emitted=%s duration_ms=%s",
+                    task_id,
+                    snapshot.status.value,
+                    emitted,
+                    int((time.monotonic() - started_at) * 1000),
+                )
                 return
             await asyncio.sleep(0.5)
 
