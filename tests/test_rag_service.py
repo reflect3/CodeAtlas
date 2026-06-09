@@ -533,6 +533,101 @@ def test_agent_stream_defers_blocking_generate_llm_invoke(monkeypatch):
     assert events[-1].answer == "streamed answer"
 
 
+def test_agent_stream_clarify_does_not_call_generation(monkeypatch):
+    class FakeLLM:
+        def __init__(self):
+            self.stream_called = False
+
+        def stream(self, _messages):
+            self.stream_called = True
+            raise AssertionError("Clarify must not stream generation")
+
+    fake_llm = FakeLLM()
+    monkeypatch.setattr("agents.rag_agent.CONFIG.get_llm", lambda: fake_llm)
+
+    agent = RAGAgent(mode="smart", use_cross_encoder=False)
+    monkeypatch.setattr(
+        agent,
+        "_invoke_query_analysis_with_outcome",
+        lambda _prompt: type(
+            "Invocation",
+            (),
+            {
+                "analysis": agent._normalize_query_analysis(
+                    type(
+                        "Analysis",
+                        (),
+                        {
+                            "is_repo_related": True,
+                            "doc_retrieval_query": "",
+                            "source_search_terms": [],
+                            "needs_clarification": True,
+                            "clarification_question": "请说明具体流程。",
+                            "reason": "ambiguous",
+                        },
+                    )()
+                ),
+                "outcome": "test_success",
+            },
+        )(),
+    )
+
+    events = list(
+        agent.stream(
+            "这个流程怎么实现",
+            "github:owner/repo",
+            "repo",
+            thread_id="test-stream-clarify",
+        )
+    )
+
+    assert fake_llm.stream_called is False
+    assert events[-1].node == "Clarify"
+    assert events[-1].answer == "请说明具体流程。"
+    assert events[-1].references == []
+    assert events[-1].code_references == []
+
+
+def test_agent_ask_clarify_returns_question_without_references(monkeypatch):
+    agent = RAGAgent(mode="smart", use_cross_encoder=False)
+    monkeypatch.setattr(
+        agent,
+        "_invoke_query_analysis_with_outcome",
+        lambda _prompt: type(
+            "Invocation",
+            (),
+            {
+                "analysis": agent._normalize_query_analysis(
+                    type(
+                        "Analysis",
+                        (),
+                        {
+                            "is_repo_related": True,
+                            "doc_retrieval_query": "",
+                            "source_search_terms": [],
+                            "needs_clarification": True,
+                            "clarification_question": "请说明具体模块。",
+                            "reason": "ambiguous",
+                        },
+                    )()
+                ),
+                "outcome": "test_success",
+            },
+        )(),
+    )
+
+    answer = agent.ask(
+        "这个模块在哪里",
+        "github:owner/repo",
+        "repo",
+        thread_id="test-ask-clarify",
+    )
+
+    assert answer.answer == "请说明具体模块。"
+    assert answer.references == []
+    assert answer.code_references == []
+
+
 def test_generate_rag_node_invokes_llm_when_not_deferred(monkeypatch):
     class FakeLLM:
         def __init__(self):

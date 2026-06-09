@@ -98,6 +98,9 @@ class RAGState(TypedDict):
     query_analysis_status: str
     query_analysis_reason: str
     query_analysis_source_search_terms: List[str]
+    clarification_needed: bool
+    clarification_question: str
+    clarification_reason: str
     intent_type: str
     doc_budget: str
     source_budget: str
@@ -133,6 +136,8 @@ class RAGQueryAnalysis(BaseModel):
     is_repo_related: bool
     doc_retrieval_query: str
     source_search_terms: List[str] = Field(default_factory=list)
+    needs_clarification: bool = False
+    clarification_question: str = ""
     reason: str = ""
 
 
@@ -937,13 +942,21 @@ class RAGAgent:
                   "is_repo_related": true,
                   "doc_retrieval_query": "concise document retrieval query",
                   "source_search_terms": ["term1", "term2"],
-                  "reason": "short diagnostic reason"
+                  "reason": "short diagnostic reason",
+                  "needs_clarification": false,
+                  "clarification_question": ""
                 }}
 
                 Rules:
                 - Return "is_repo_related": false only for questions outside the current repository.
                 - For repository-related questions, "doc_retrieval_query" must be a concise retrieval query.
+                - If a repository-related question contains a vague reference that cannot
+                  be resolved from bounded conversation history, set
+                  "needs_clarification": true and provide one short clarification
+                  question in "clarification_question".
                 - For non-repository questions, "doc_retrieval_query" may be empty.
+                - For non-repository questions, keep "needs_clarification": false and
+                  do not use clarification to handle out-of-scope requests.
                 - "source_search_terms" must contain only concrete file names, paths,
                   identifiers, API names, class/function names, or business/domain terms
                   likely to appear in source code.
@@ -951,6 +964,9 @@ class RAGAgent:
                   function, class, module, 哪里, 实现, or 模块.
                 - Use bounded conversation history only to resolve vague references such
                   as "it" or "this flow".
+                - Do not ask for clarification for broad documentation or architecture
+                  questions such as README, project structure, overall architecture,
+                  or what this repository does.
                 - Do not provide confidence scores, alternate queries, multi-query plans,
                   long explanations, or final answers.
                 """
@@ -1105,6 +1121,7 @@ class RAGAgent:
         # Add nodes
         if self.mode in {"smart", "cite"}:
             graph.add_node("query_analysis", self._query_analysis_node)
+            graph.add_node("clarify", self._clarify_node)
         graph.add_node("check_intent", self._check_intent_node)
         graph.add_node("rewrite", self._rewrite_node)
         graph.add_node("retrieve", self._retrieve_node)
@@ -1123,6 +1140,7 @@ class RAGAgent:
                 self._route_after_query_analysis,
                 {
                     "intent_gate": "intent_budget_gate",
+                    "clarify": "clarify",
                     "direct": "generate_direct",
                     "legacy": "check_intent",
                 },
@@ -1179,6 +1197,8 @@ class RAGAgent:
             },
         )
         graph.add_edge("evidence_merge", "generate_rag")
+        if self.mode in {"smart", "cite"}:
+            graph.add_edge("clarify", END)
         graph.add_edge("generate_rag", END)
         graph.add_edge("generate_direct", END)
 
@@ -1186,14 +1206,14 @@ class RAGAgent:
 
     @staticmethod
     def _route_after_query_analysis(state: RAGState) -> str:
-        # Planner failures and direct-route successes both have is_repo_related=False;
-        # status must be checked first to preserve the legacy fallback path.
         status = state.get("query_analysis_status", "not_run")
-        if status == "failed":
+        if status != "ok":
             return "legacy"
-        if status == "ok":
-            return "intent_gate" if state.get("is_repo_related", False) else "direct"
-        return "legacy"
+        if not state.get("is_repo_related", False):
+            return "direct"
+        if state.get("clarification_needed", False):
+            return "clarify"
+        return "intent_gate"
 
     @staticmethod
     def _contains_any(text: str, terms: Sequence[str]) -> bool:
@@ -1642,7 +1662,7 @@ class RAGAgent:
                 "rag_query_analysis status=ok outcome=%s mode=%s repo_dir=%s "
                 "repo_name=%s is_repo_related=%s question_chars=%s "
                 "retrieval_query_chars=%s source_terms=%s "
-                "source_term_values=%s elapsed_ms=%s",
+                "source_term_values=%s needs_clarification=%s elapsed_ms=%s",
                 invocation.outcome,
                 self.mode,
                 repo_dir,
@@ -1652,27 +1672,71 @@ class RAGAgent:
                 len(normalized.doc_retrieval_query),
                 len(normalized.source_search_terms),
                 SourceCodeSearcher._loggable_terms(normalized.source_search_terms),
+                normalized.needs_clarification,
                 elapsed_ms,
             )
-            route = "intent_gate" if normalized.is_repo_related else "direct"
+            history = self._get_history(state)
+            clar_needed = False
+            clar_question = ""
+            clar_reason = ""
             update: RAGState = {
                 "query_analysis_status": "ok",
                 "query_analysis_reason": normalized.reason,
                 "query_analysis_source_search_terms": normalized.source_search_terms,
                 "is_repo_related": normalized.is_repo_related,
                 "original_question": original_question,
+                "clarification_needed": False,
+                "clarification_question": "",
+                "clarification_reason": "",
                 "messages": state["messages"]
                 + [
                     SystemMessage(
-                        content=(
-                            f"[QueryAnalysis]: status=ok route={route} "
-                            f"terms={len(normalized.source_search_terms)}"
-                        )
+                        content="[QueryAnalysis]: status=ok route=pending"
                     )
                 ],
             }
             if normalized.is_repo_related:
-                update["question"] = normalized.doc_retrieval_query
+                heuristic_needed, heuristic_question, heuristic_reason = (
+                    self._should_clarify_query(
+                        original_question, history, normalized, repo_name
+                    )
+                )
+                clar_allowed = (
+                    not normalized.source_search_terms
+                    and not self._is_broad_doc_question(original_question)
+                )
+                clar_needed = bool(
+                    clar_allowed
+                    and (normalized.needs_clarification or heuristic_needed)
+                )
+                if clar_needed:
+                    clar_question = (
+                        normalized.clarification_question
+                        or heuristic_question
+                        or self._default_clarification_question(
+                            original_question, repo_name
+                        )
+                    )
+                    clar_reason = (
+                        "llm_needs_clarification"
+                        if normalized.needs_clarification
+                        else heuristic_reason
+                    )
+                    update["clarification_needed"] = True
+                    update["clarification_question"] = clar_question
+                    update["clarification_reason"] = clar_reason
+                else:
+                    update["question"] = normalized.doc_retrieval_query or original_question
+            route = self._route_after_query_analysis(update)
+            update["messages"] = state["messages"] + [
+                SystemMessage(
+                    content=(
+                        f"[QueryAnalysis]: status=ok route={route} "
+                        f"terms={len(normalized.source_search_terms)} "
+                        f"clarify={clar_needed}"
+                    )
+                )
+            ]
             return update
         except Exception as exc:
             elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
@@ -1698,6 +1762,9 @@ class RAGAgent:
                 "query_analysis_status": "failed",
                 "query_analysis_reason": reason,
                 "query_analysis_source_search_terms": [],
+                "clarification_needed": False,
+                "clarification_question": "",
+                "clarification_reason": "",
                 "messages": state["messages"]
                 + [
                     SystemMessage(
@@ -1782,19 +1849,24 @@ class RAGAgent:
 
     @staticmethod
     def _validate_query_analysis_payload(payload: Dict[str, Any]) -> None:
-        expected_keys = {
+        required_keys = {
             "is_repo_related",
             "doc_retrieval_query",
             "source_search_terms",
             "reason",
         }
-        if set(payload.keys()) != expected_keys:
+        optional_keys = {"needs_clarification", "clarification_question"}
+        payload_keys = set(payload.keys())
+        if not required_keys.issubset(payload_keys) or not payload_keys.issubset(
+            required_keys | optional_keys
+        ):
             raise ValueError("invalid_query_analysis_keys")
 
     @classmethod
     def _normalize_query_analysis(cls, analysis: RAGQueryAnalysis) -> RAGQueryAnalysis:
         doc_retrieval_query = str(analysis.doc_retrieval_query or "").strip()[:500]
-        if analysis.is_repo_related and not doc_retrieval_query:
+        needs_clarification = bool(analysis.needs_clarification)
+        if analysis.is_repo_related and not needs_clarification and not doc_retrieval_query:
             raise ValueError("missing_doc_retrieval_query")
         return RAGQueryAnalysis(
             is_repo_related=analysis.is_repo_related,
@@ -1802,7 +1874,98 @@ class RAGAgent:
             source_search_terms=cls._normalize_source_search_terms(
                 analysis.source_search_terms
             ),
+            needs_clarification=needs_clarification,
+            clarification_question=cls._bounded_plain_text(
+                analysis.clarification_question, 300
+            ),
             reason=cls._bounded_diagnostic(analysis.reason),
+        )
+
+    @staticmethod
+    def _bounded_plain_text(value: str, limit: int = 300) -> str:
+        text = re.sub(r"\s+", " ", str(value or "")).strip()
+        return text[:limit]
+
+    @classmethod
+    def _has_ambiguous_reference(cls, question: str) -> bool:
+        text = str(question or "")
+        lowered = text.lower()
+        chinese_ambiguous = cls._contains_any(
+            text,
+            (
+                "这个流程",
+                "这个服务",
+                "这个模块",
+                "这个接口",
+                "这个功能",
+                "这里",
+                "它",
+            ),
+        )
+        english_ambiguous = bool(
+            re.search(
+                r"\b(this\s+(flow|service|module|endpoint|feature)|this|it)\b",
+                lowered,
+            )
+        )
+        return chinese_ambiguous or english_ambiguous
+
+    @classmethod
+    def _is_broad_doc_question(cls, question: str) -> bool:
+        text = str(question or "")
+        lowered = text.lower()
+        return cls._has_document_scope_signal(text, lowered) or cls._contains_any(
+            text,
+            (
+                "这个项目是做什么",
+                "项目是做什么",
+                "项目结构",
+                "整体架构",
+                "有哪些模块",
+                "模块有哪些",
+                "介绍一下这个项目",
+            ),
+        ) or cls._contains_any(
+            lowered,
+            (
+                "what does this repository do",
+                "what does this project do",
+                "project structure",
+                "overall architecture",
+                "architecture",
+                "structure",
+                "readme",
+            ),
+        )
+
+    @staticmethod
+    def _default_clarification_question(_question: str, _repo_name: str) -> str:
+        return (
+            "我还不能确定你指的是仓库里的哪一部分。"
+            "请补充具体文件、类名、函数名、接口名、模块名或业务对象。"
+        )
+
+    def _should_clarify_query(
+        self,
+        original_question: str,
+        history: str,
+        analysis: RAGQueryAnalysis,
+        repo_name: str,
+    ) -> Tuple[bool, str, str]:
+        if not analysis.is_repo_related:
+            return False, "", ""
+        if analysis.source_search_terms:
+            return False, "", ""
+        if self._is_broad_doc_question(original_question):
+            return False, "", ""
+        if not self._has_ambiguous_reference(original_question):
+            return False, "", ""
+        if str(history or "").strip():
+            return False, "", ""
+        return (
+            True,
+            self._default_clarification_question(original_question, repo_name),
+            "ambiguous_reference_no_history",
         )
 
     def _invoke_intent_check_with_outcome(
@@ -4012,6 +4175,41 @@ class RAGAgent:
             ],
         }
 
+    def _clarify_node(self, state: RAGState) -> RAGState:
+        """Return a clarification question without running retrieval or generation."""
+        original_question = state.get("original_question", state.get("question", ""))
+        repo_name = state.get("repo_name", "")
+        question = (
+            self._bounded_plain_text(state.get("clarification_question", ""), 300)
+            or self._default_clarification_question(original_question, repo_name)
+        )
+        reason = self._bounded_reason(
+            state.get("clarification_reason", "") or "unspecified"
+        )
+        source_evidence = {
+            "snippets": [],
+            "context": "",
+            "code_references": [],
+            "status": "skipped",
+            "diagnostics": {"reason": "clarification_needed"},
+        }
+        return {
+            "answer": question,
+            "thinking": "",
+            "documents": [],
+            "accumulated_docs": [],
+            "source_search_needed": False,
+            "source_search_context": "",
+            "source_search_status": "skipped",
+            "source_evidence_status": "skipped",
+            "source_evidence": source_evidence,
+            "wiki_evidence": {},
+            "merged_evidence": {},
+            "code_references": [],
+            "messages": state["messages"]
+            + [SystemMessage(content=f"[Clarify]: reason={reason}")],
+        }
+
     def _generate_rag_node(self, state: RAGState) -> RAGState:
         """Generate answer using RAG context with RRF fusion and Cross-Encoder reranking.
 
@@ -4621,6 +4819,9 @@ class RAGAgent:
             "query_analysis_status": "not_run",
             "query_analysis_reason": "",
             "query_analysis_source_search_terms": [],
+            "clarification_needed": False,
+            "clarification_question": "",
+            "clarification_reason": "",
             "intent_type": "doc",
             "doc_budget": "high",
             "source_budget": "none",
@@ -4787,6 +4988,7 @@ class RAGAgent:
 
         # Track state for streaming generation
         last_state = None
+        should_stream_generate = False
 
         for s in self.app.stream(
             state,
@@ -4801,6 +5003,7 @@ class RAGAgent:
             # For Generate node, we'll handle streaming separately
             if node == "Generate":
                 last_state = s
+                should_stream_generate = True
                 # Don't yield the pre-computed answer, we'll stream it below
                 continue
 
@@ -4821,7 +5024,7 @@ class RAGAgent:
             last_state = s
 
         # Now handle the Generate phase with true token streaming
-        if last_state is not None:
+        if should_stream_generate and last_state is not None:
             yield from self._stream_generation(last_state)
 
     def _stream_generation(self, state: RAGState):
@@ -4964,6 +5167,9 @@ class RAGAgent:
             "query_analysis_status": "not_run",
             "query_analysis_reason": "",
             "query_analysis_source_search_terms": [],
+            "clarification_needed": False,
+            "clarification_question": "",
+            "clarification_reason": "",
             "defer_generation": False,
         }
         file_name = f"{thread_id}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
@@ -4986,6 +5192,9 @@ class RAGAgent:
             app_state["query_analysis_status"] = "not_run"
             app_state["query_analysis_reason"] = ""
             app_state["query_analysis_source_search_terms"] = []
+            app_state["clarification_needed"] = False
+            app_state["clarification_question"] = ""
+            app_state["clarification_reason"] = ""
             app_state["defer_generation"] = False
             app_state = self._stream_and_print(
                 self.app.stream(

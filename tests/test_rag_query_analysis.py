@@ -1,7 +1,7 @@
 import logging
 
 import pytest
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, HumanMessage
 
 from agents.rag_agent import RAGAgent, RAGQueryAnalysis, RAGQueryAnalysisInvocation
 
@@ -27,6 +27,9 @@ def _state(question="Where is RAGAgent implemented?"):
         "query_analysis_status": "not_run",
         "query_analysis_reason": "",
         "query_analysis_source_search_terms": [],
+        "clarification_needed": False,
+        "clarification_question": "",
+        "clarification_reason": "",
     }
 
 
@@ -58,6 +61,7 @@ def test_smart_and_cite_graph_enter_query_analysis(mode):
     }
     assert query_edges == {
         ("intent_budget_gate", "intent_gate"),
+        ("clarify", "clarify"),
         ("generate_direct", "direct"),
         ("check_intent", "legacy"),
     }
@@ -81,6 +85,26 @@ def test_query_analysis_route_is_status_first():
             {"query_analysis_status": "ok", "is_repo_related": False}
         )
         == "direct"
+    )
+    assert (
+        RAGAgent._route_after_query_analysis(
+            {
+                "query_analysis_status": "ok",
+                "is_repo_related": False,
+                "clarification_needed": True,
+            }
+        )
+        == "direct"
+    )
+    assert (
+        RAGAgent._route_after_query_analysis(
+            {
+                "query_analysis_status": "ok",
+                "is_repo_related": True,
+                "clarification_needed": True,
+            }
+        )
+        == "clarify"
     )
     assert RAGAgent._route_after_query_analysis({"is_repo_related": True}) == "legacy"
 
@@ -137,6 +161,7 @@ def test_query_analysis_node_success_keeps_non_repo_question_unchanged(monkeypat
 
     assert output["query_analysis_status"] == "ok"
     assert output["is_repo_related"] is False
+    assert output["clarification_needed"] is False
     assert "question" not in output
     assert RAGAgent._route_after_query_analysis(output) == "direct"
 
@@ -329,3 +354,159 @@ def test_invalid_query_analysis_payloads_fail_whole_step(content):
     with pytest.raises(Exception):
         analysis = agent._parse_query_analysis_json(content)
         agent._normalize_query_analysis(analysis)
+
+
+def test_query_analysis_payload_accepts_optional_clarify_fields():
+    analysis = RAGAgent._parse_query_analysis_json(
+        '{"is_repo_related": true, '
+        '"doc_retrieval_query": "", '
+        '"source_search_terms": [], '
+        '"reason": "ambiguous", '
+        '"needs_clarification": true, '
+        '"clarification_question": "Which flow?"}'
+    )
+    normalized = RAGAgent._normalize_query_analysis(analysis)
+
+    assert normalized.needs_clarification is True
+    assert normalized.clarification_question == "Which flow?"
+    assert normalized.doc_retrieval_query == ""
+
+
+def test_query_analysis_payload_rejects_unknown_clarify_fields():
+    with pytest.raises(ValueError, match="invalid_query_analysis_keys"):
+        RAGAgent._parse_query_analysis_json(
+            '{"is_repo_related": true, '
+            '"doc_retrieval_query": "query", '
+            '"source_search_terms": [], '
+            '"reason": "ok", '
+            '"needs_clarification": false, '
+            '"clarification_question": "", '
+            '"confidence": 0.5}'
+        )
+
+
+def test_query_analysis_node_uses_llm_clarification_when_allowed(monkeypatch):
+    agent = RAGAgent(mode="smart", use_cross_encoder=False)
+    monkeypatch.setattr(
+        agent,
+        "_invoke_query_analysis_with_outcome",
+        lambda _prompt: RAGQueryAnalysisInvocation(
+            analysis=RAGQueryAnalysis(
+                is_repo_related=True,
+                doc_retrieval_query="",
+                source_search_terms=[],
+                needs_clarification=True,
+                clarification_question="请说明具体流程。",
+                reason="ambiguous flow",
+            ),
+            outcome="test_success",
+        ),
+    )
+
+    output = agent._query_analysis_node(_state("这个流程怎么实现"))
+
+    assert output["clarification_needed"] is True
+    assert output["clarification_question"] == "请说明具体流程。"
+    assert output["clarification_reason"] == "llm_needs_clarification"
+    assert "question" not in output
+    assert RAGAgent._route_after_query_analysis(output) == "clarify"
+
+
+def test_query_analysis_node_heuristic_clarifies_empty_history(monkeypatch):
+    agent = RAGAgent(mode="smart", use_cross_encoder=False)
+    monkeypatch.setattr(
+        agent,
+        "_invoke_query_analysis_with_outcome",
+        lambda _prompt: RAGQueryAnalysisInvocation(
+            analysis=RAGQueryAnalysis(
+                is_repo_related=True,
+                doc_retrieval_query="这个流程怎么实现",
+                source_search_terms=[],
+                reason="repo question",
+            ),
+            outcome="test_success",
+        ),
+    )
+
+    output = agent._query_analysis_node(_state("这个流程怎么实现"))
+
+    assert output["clarification_needed"] is True
+    assert "不能确定" in output["clarification_question"]
+    assert "具体文件" in output["clarification_question"]
+    assert output["clarification_reason"] == "ambiguous_reference_no_history"
+    assert RAGAgent._route_after_query_analysis(output) == "clarify"
+
+
+def test_query_analysis_node_does_not_heuristically_clarify_with_history(monkeypatch):
+    agent = RAGAgent(mode="smart", use_cross_encoder=False)
+    monkeypatch.setattr(
+        agent,
+        "_invoke_query_analysis_with_outcome",
+        lambda _prompt: RAGQueryAnalysisInvocation(
+            analysis=RAGQueryAnalysis(
+                is_repo_related=True,
+                doc_retrieval_query="payment flow implementation",
+                source_search_terms=[],
+                reason="history resolved",
+            ),
+            outcome="test_success",
+        ),
+    )
+    state = _state("这个流程怎么实现")
+    state["messages"] = [HumanMessage(content="上文讨论的是支付流程。")]
+
+    output = agent._query_analysis_node(state)
+
+    assert output["clarification_needed"] is False
+    assert output["question"] == "payment flow implementation"
+    assert RAGAgent._route_after_query_analysis(output) == "intent_gate"
+
+
+def test_query_analysis_node_does_not_clarify_when_terms_exist(monkeypatch):
+    agent = RAGAgent(mode="cite", use_cross_encoder=False)
+    monkeypatch.setattr(
+        agent,
+        "_invoke_query_analysis_with_outcome",
+        lambda _prompt: RAGQueryAnalysisInvocation(
+            analysis=RAGQueryAnalysis(
+                is_repo_related=True,
+                doc_retrieval_query="RAGAgent flow",
+                source_search_terms=["RAGAgent"],
+                needs_clarification=True,
+                clarification_question="Which flow?",
+                reason="ambiguous but has terms",
+            ),
+            outcome="test_success",
+        ),
+    )
+
+    output = agent._query_analysis_node(_state("这个流程怎么实现"))
+
+    assert output["clarification_needed"] is False
+    assert output["question"] == "RAGAgent flow"
+    assert RAGAgent._route_after_query_analysis(output) == "intent_gate"
+
+
+def test_query_analysis_node_does_not_clarify_broad_doc_question(monkeypatch):
+    agent = RAGAgent(mode="smart", use_cross_encoder=False)
+    monkeypatch.setattr(
+        agent,
+        "_invoke_query_analysis_with_outcome",
+        lambda _prompt: RAGQueryAnalysisInvocation(
+            analysis=RAGQueryAnalysis(
+                is_repo_related=True,
+                doc_retrieval_query="project structure",
+                source_search_terms=[],
+                needs_clarification=True,
+                clarification_question="Which module?",
+                reason="broad question",
+            ),
+            outcome="test_success",
+        ),
+    )
+
+    output = agent._query_analysis_node(_state("项目结构是什么"))
+
+    assert output["clarification_needed"] is False
+    assert output["question"] == "project structure"
+    assert RAGAgent._route_after_query_analysis(output) == "intent_gate"

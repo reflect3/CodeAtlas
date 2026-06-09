@@ -224,7 +224,7 @@ export interface RagAskResponseData {
   delta?: string // Incremental token for streaming output. When present, append to current answer.
   thinking?: string // Provider-returned thinking/reasoning text, separate from answer.
   thinking_delta?: string // Incremental thinking/reasoning token for streaming output.
-  node?: string // Current node name, e.g. "Intent" / "Rewrite" / "Retrieve" / "Judge" / "Generate"
+  node?: string // Current node name, e.g. "Intent" / "Rewrite" / "Retrieve" / "Judge" / "Clarify" / "Generate"
   sources?: string[] // Referenced document sources used for the answer
   references?: RagSource[] // Structured referenced wiki sources used for the answer
   code_references?: RagCodeReference[] // Structured source-code locations used for the answer

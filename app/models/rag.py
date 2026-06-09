@@ -113,7 +113,7 @@ class RAGStreamStepData(BaseModel):
     )
     node: Optional[str] = Field(
         ...,
-        description='Current RAG node name, e.g. "Intent", "Rewrite", "Retrieve", "Judge", "Generate"',
+        description='Current RAG node name, e.g. "Intent", "Rewrite", "Retrieve", "Judge", "Clarify", "Generate"',
     )
     sources: List[str] = Field(
         default_factory=list,
