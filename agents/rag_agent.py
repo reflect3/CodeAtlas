@@ -149,6 +149,50 @@ class RAGQueryAnalysisInvocationError(RuntimeError):
         self.cause = cause
 
 
+class RAGIntentCheckDecision(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    is_repo_related: bool = Field(
+        description="Whether the question is specifically about the current repository."
+    )
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class RAGIntentCheckInvocation:
+    decision: RAGIntentCheckDecision
+    outcome: str
+
+
+class RAGIntentCheckInvocationError(RuntimeError):
+    def __init__(self, outcome: str, cause: Exception):
+        super().__init__(str(cause))
+        self.outcome = outcome
+        self.cause = cause
+
+
+class RAGDocumentSufficiencyDecision(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    is_sufficient: bool = Field(
+        description="Whether the retrieved evidence is sufficient to answer the question."
+    )
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class RAGDocumentSufficiencyInvocation:
+    decision: RAGDocumentSufficiencyDecision
+    outcome: str
+
+
+class RAGDocumentSufficiencyInvocationError(RuntimeError):
+    def __init__(self, outcome: str, cause: Exception):
+        super().__init__(str(cause))
+        self.outcome = outcome
+        self.cause = cause
+
+
 @dataclass(frozen=True)
 class RAGIntentBudgetDecision:
     intent_type: Literal["doc", "source", "mixed"]
@@ -796,9 +840,17 @@ class RAGAgent:
                 - Contain direct or highly relevant information for the core of the question
                 - Include concrete technical details (code, APIs, configuration, etc.)
 
-                Reply with ONLY:
-                - "yes" if the documents are sufficient
-                - "no" if more information is needed
+                Return ONLY valid JSON or structured output with exactly these keys:
+                {{
+                  "is_sufficient": true,
+                  "reason": "short diagnostic reason"
+                }}
+
+                Rules:
+                - "is_sufficient" must be a JSON boolean true or false, not a string.
+                - Use true only when the retrieved documents satisfy the criteria above.
+                - Use false when more information is needed.
+                - Do not include confidence scores, alternate answers, or final answers.
                 """
             ).strip(),
         )
@@ -814,19 +866,29 @@ class RAGAgent:
                 User question:
                 {question}
 
-                Answer "yes" if the question is about:
+                Return ONLY valid JSON or structured output with exactly these keys:
+                {{
+                  "is_repo_related": true,
+                  "reason": "short diagnostic reason"
+                }}
+
+                Repository-related questions include:
                 - This repository in general (introduction, overview, what it does, etc.)
                 - This repository's codebase, architecture, or design
                 - Specific files, modules, classes, or functions in this repo
                 - How to use, configure, or extend this repo
                 - Understanding or learning about this repository
 
-                Answer "no" only if the question is:
+                Non-repository questions include:
                 - About general programming concepts unrelated to this repo
                 - About other projects or repositories
                 - Pure chit-chat with no connection to this repository
 
-                Reply with ONLY "yes" or "no".
+                Rules:
+                - "is_repo_related" must be a JSON boolean true or false, not a string.
+                - Use true only for questions specifically about the current repository.
+                - Use false for out-of-scope questions.
+                - Do not include confidence scores, alternate classifications, or final answers.
                 """
             ).strip(),
         )
@@ -1743,6 +1805,187 @@ class RAGAgent:
             reason=cls._bounded_diagnostic(analysis.reason),
         )
 
+    def _invoke_intent_check_with_outcome(
+        self, prompt: HumanMessage
+    ) -> RAGIntentCheckInvocation:
+        """Invoke repository intent check with validated structured output."""
+        llm = CONFIG.get_llm()
+        native_error = ""
+        if bool(getattr(CONFIG, "LLM_SUPPORTS_STRUCTURED_OUTPUT", False)) and hasattr(
+            llm, "with_structured_output"
+        ):
+            try:
+                structured_llm = llm.with_structured_output(
+                    RAGIntentCheckDecision, include_raw=True
+                )
+                result = structured_llm.invoke([prompt])
+                decision = self._coerce_structured_intent_check(result)
+                decision = self._normalize_intent_check_decision(decision)
+                return RAGIntentCheckInvocation(
+                    decision=decision,
+                    outcome="native_structured_success",
+                )
+            except Exception as exc:
+                native_error = type(exc).__name__
+                logger.info(
+                    "rag_intent_check native_status=failed fallback=json reason=%s",
+                    native_error,
+                )
+
+        try:
+            response = llm.invoke([prompt])
+            content = self._extract_answer_text(response)
+            decision = self._parse_intent_check_json(content)
+            decision = self._normalize_intent_check_decision(decision)
+        except Exception as exc:
+            outcome = "json_failed_after_native" if native_error else "json_failed"
+            raise RAGIntentCheckInvocationError(outcome, exc) from exc
+
+        outcome = "json_fallback_success" if native_error else "json_success"
+        invocation = RAGIntentCheckInvocation(decision=decision, outcome=outcome)
+        if native_error:
+            logger.info(
+                "rag_intent_check native_status=failed json_status=ok reason=%s",
+                native_error,
+            )
+        return invocation
+
+    @classmethod
+    def _coerce_structured_intent_check(
+        cls, result: Any
+    ) -> RAGIntentCheckDecision:
+        if not isinstance(result, dict):
+            raise ValueError("invalid_native_result")
+        if result.get("parsing_error") is not None:
+            raise ValueError("native_parsing_error")
+        parsed = result.get("parsed")
+        if parsed is None:
+            raise ValueError("native_parsed_none")
+        if isinstance(parsed, RAGIntentCheckDecision):
+            return parsed
+        if isinstance(parsed, BaseModel):
+            parsed = parsed.model_dump()
+        if isinstance(parsed, dict):
+            cls._validate_intent_check_payload(parsed)
+            return RAGIntentCheckDecision.model_validate(parsed)
+        raise ValueError("invalid_native_parsed")
+
+    @classmethod
+    def _parse_intent_check_json(cls, content: str) -> RAGIntentCheckDecision:
+        parsed = json.loads(cls._strip_json_fences(content))
+        if not isinstance(parsed, dict) or not parsed:
+            raise ValueError("invalid_json_payload")
+        cls._validate_intent_check_payload(parsed)
+        return RAGIntentCheckDecision.model_validate(parsed)
+
+    @staticmethod
+    def _validate_intent_check_payload(payload: Dict[str, Any]) -> None:
+        expected_keys = {"is_repo_related", "reason"}
+        if set(payload.keys()) != expected_keys:
+            raise ValueError("invalid_intent_check_keys")
+
+    @classmethod
+    def _normalize_intent_check_decision(
+        cls, decision: RAGIntentCheckDecision
+    ) -> RAGIntentCheckDecision:
+        return RAGIntentCheckDecision(
+            is_repo_related=decision.is_repo_related,
+            reason=cls._bounded_diagnostic(decision.reason),
+        )
+
+    def _invoke_document_sufficiency_with_outcome(
+        self, prompt: HumanMessage
+    ) -> RAGDocumentSufficiencyInvocation:
+        """Invoke document sufficiency check with validated structured output."""
+        llm = CONFIG.get_llm()
+        native_error = ""
+        if bool(getattr(CONFIG, "LLM_SUPPORTS_STRUCTURED_OUTPUT", False)) and hasattr(
+            llm, "with_structured_output"
+        ):
+            try:
+                structured_llm = llm.with_structured_output(
+                    RAGDocumentSufficiencyDecision, include_raw=True
+                )
+                result = structured_llm.invoke([prompt])
+                decision = self._coerce_structured_document_sufficiency(result)
+                decision = self._normalize_document_sufficiency_decision(decision)
+                return RAGDocumentSufficiencyInvocation(
+                    decision=decision,
+                    outcome="native_structured_success",
+                )
+            except Exception as exc:
+                native_error = type(exc).__name__
+                logger.info(
+                    "rag_judge native_status=failed fallback=json reason=%s",
+                    native_error,
+                )
+
+        try:
+            response = llm.invoke([prompt])
+            content = self._extract_answer_text(response)
+            decision = self._parse_document_sufficiency_json(content)
+            decision = self._normalize_document_sufficiency_decision(decision)
+        except Exception as exc:
+            outcome = "json_failed_after_native" if native_error else "json_failed"
+            raise RAGDocumentSufficiencyInvocationError(outcome, exc) from exc
+
+        outcome = "json_fallback_success" if native_error else "json_success"
+        invocation = RAGDocumentSufficiencyInvocation(
+            decision=decision,
+            outcome=outcome,
+        )
+        if native_error:
+            logger.info(
+                "rag_judge native_status=failed json_status=ok reason=%s",
+                native_error,
+            )
+        return invocation
+
+    @classmethod
+    def _coerce_structured_document_sufficiency(
+        cls, result: Any
+    ) -> RAGDocumentSufficiencyDecision:
+        if not isinstance(result, dict):
+            raise ValueError("invalid_native_result")
+        if result.get("parsing_error") is not None:
+            raise ValueError("native_parsing_error")
+        parsed = result.get("parsed")
+        if parsed is None:
+            raise ValueError("native_parsed_none")
+        if isinstance(parsed, RAGDocumentSufficiencyDecision):
+            return parsed
+        if isinstance(parsed, BaseModel):
+            parsed = parsed.model_dump()
+        if isinstance(parsed, dict):
+            cls._validate_document_sufficiency_payload(parsed)
+            return RAGDocumentSufficiencyDecision.model_validate(parsed)
+        raise ValueError("invalid_native_parsed")
+
+    @classmethod
+    def _parse_document_sufficiency_json(
+        cls, content: str
+    ) -> RAGDocumentSufficiencyDecision:
+        parsed = json.loads(cls._strip_json_fences(content))
+        if not isinstance(parsed, dict) or not parsed:
+            raise ValueError("invalid_json_payload")
+        cls._validate_document_sufficiency_payload(parsed)
+        return RAGDocumentSufficiencyDecision.model_validate(parsed)
+
+    @staticmethod
+    def _validate_document_sufficiency_payload(payload: Dict[str, Any]) -> None:
+        expected_keys = {"is_sufficient", "reason"}
+        if set(payload.keys()) != expected_keys:
+            raise ValueError("invalid_document_sufficiency_keys")
+
+    @classmethod
+    def _normalize_document_sufficiency_decision(
+        cls, decision: RAGDocumentSufficiencyDecision
+    ) -> RAGDocumentSufficiencyDecision:
+        return RAGDocumentSufficiencyDecision(
+            is_sufficient=decision.is_sufficient,
+            reason=cls._bounded_diagnostic(decision.reason),
+        )
+
     @staticmethod
     def _bounded_diagnostic(value: Any, limit: int = 300) -> str:
         return str(value or "").strip()[:limit]
@@ -1758,20 +2001,59 @@ class RAGAgent:
         """Determine if question is repository-related."""
         question = state["question"]
         repo_name = state["repo_name"]
+        repo_dir = state.get("repo_dir", "")
+        started = time.perf_counter()
 
         prompt = self._create_intent_check_prompt(question, repo_name)
-        judgment = self._invoke_llm(prompt)
-        is_repo_related = "yes" in judgment.lower()
+        try:
+            invocation = self._invoke_intent_check_with_outcome(prompt)
+            decision = self._normalize_intent_check_decision(invocation.decision)
+            is_repo_related = decision.is_repo_related
+            elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
+            logger.info(
+                "rag_intent_check status=ok outcome=%s mode=%s repo_dir=%s "
+                "repo_name=%s is_repo_related=%s reason=%s question_chars=%s "
+                "elapsed_ms=%s",
+                invocation.outcome,
+                self.mode,
+                repo_dir,
+                repo_name,
+                is_repo_related,
+                decision.reason,
+                len(question),
+                elapsed_ms,
+            )
+            system_message = (
+                f"[Intent]: {'Repository' if is_repo_related else 'General'} question"
+            )
+        except Exception as exc:
+            elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
+            outcome = "failed"
+            diagnostic_exc = exc
+            if isinstance(exc, RAGIntentCheckInvocationError):
+                outcome = exc.outcome
+                diagnostic_exc = exc.cause
+            reason = self._exception_diagnostic(diagnostic_exc)
+            is_repo_related = False
+            logger.warning(
+                "rag_intent_check status=failed fallback=direct reason=%s "
+                "outcome=%s mode=%s repo_dir=%s repo_name=%s question_chars=%s "
+                "elapsed_ms=%s",
+                reason,
+                outcome,
+                self.mode,
+                repo_dir,
+                repo_name,
+                len(question),
+                elapsed_ms,
+            )
+            system_message = "[Intent]: General question (structured parse failed)"
 
         return {
             "is_repo_related": is_repo_related,
-            "original_question": question,  # Preserve original question
+            "original_question": question,
             "messages": state["messages"]
-            + [
-                SystemMessage(
-                    content=f"[Intent]: {'Repository' if is_repo_related else 'General'} question"
-                )
-            ],
+            + [SystemMessage(content=system_message)],
         }
 
     def _rewrite_node(self, state: RAGState) -> RAGState:
@@ -1887,12 +2169,52 @@ class RAGAgent:
         else:
             context = wiki_context
 
-        prompt = self._create_judge_prompt(original_question, context)
-        judgment = self._invoke_llm(prompt)
-        is_sufficient = any(
-            word in judgment.lower() for word in ["yes", "sufficient", "enough"]
-        )
         next_judge_calls = wiki_judge_calls + 1
+        prompt = self._create_judge_prompt(original_question, context)
+        started = time.perf_counter()
+        try:
+            invocation = self._invoke_document_sufficiency_with_outcome(prompt)
+            decision = self._normalize_document_sufficiency_decision(
+                invocation.decision
+            )
+            is_sufficient = decision.is_sufficient
+            elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
+            logger.info(
+                "rag_judge status=ok outcome=%s mode=%s repo_dir=%s "
+                "is_sufficient=%s reason=%s question_chars=%s context_chars=%s "
+                "wiki_judge_calls=%s elapsed_ms=%s",
+                invocation.outcome,
+                self.mode,
+                state.get("repo_dir", ""),
+                is_sufficient,
+                decision.reason,
+                len(original_question),
+                len(context),
+                next_judge_calls,
+                elapsed_ms,
+            )
+        except Exception as exc:
+            elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
+            outcome = "failed"
+            diagnostic_exc = exc
+            if isinstance(exc, RAGDocumentSufficiencyInvocationError):
+                outcome = exc.outcome
+                diagnostic_exc = exc.cause
+            reason = self._exception_diagnostic(diagnostic_exc)
+            is_sufficient = False
+            logger.warning(
+                "rag_judge status=failed fallback=insufficient reason=%s "
+                "outcome=%s mode=%s repo_dir=%s question_chars=%s "
+                "context_chars=%s wiki_judge_calls=%s elapsed_ms=%s",
+                reason,
+                outcome,
+                self.mode,
+                state.get("repo_dir", ""),
+                len(original_question),
+                len(context),
+                next_judge_calls,
+                elapsed_ms,
+            )
 
         if not is_sufficient:
             # Documents insufficient, retry with larger k
